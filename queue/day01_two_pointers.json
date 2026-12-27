@@ -1,0 +1,275 @@
+{
+  "id": "day01_two_pointers",
+  "dayLabel": "DAY 01/30",
+  "series": "ScriptWise",
+  "handle": "@stackbyankaj",
+  "title": "Day 1/30: Two Pointers (Pair Sum = 100)",
+  "subtitle": "Brute Force O(n²) → Optimal O(n)",
+  "target": 100,
+  "array": [10, 22, 35, 48, 52, 65, 88],
+  "code": {
+    "filename": "two_pointers.py",
+    "language": "python",
+    "lines": [
+      "def two_sum_sorted(nums, target):",
+      "    L, R = 0, len(nums) - 1",
+      "    while L < R:",
+      "        s = nums[L] + nums[R]",
+      "        if s == target:",
+      "            return [L, R]",
+      "        elif s < target:",
+      "            L += 1",
+      "        else:",
+      "            R -= 1",
+      "    return []"
+    ]
+  },
+  "outroRecipients": [
+    {
+      "name": "Krishna",
+      "initials": "K",
+      "handle": "@krishna.dev",
+      "selected": false,
+      "accentColor": "#38BDF8"
+    },
+    {
+      "name": "Hritik Suman",
+      "initials": "HS",
+      "handle": "@hritik.suman",
+      "selected": true,
+      "accentColor": "#818CF8"
+    },
+    {
+      "name": "Shreyashri",
+      "initials": "S",
+      "handle": "@shreyashri",
+      "selected": false,
+      "accentColor": "#F472B6"
+    },
+    {
+      "name": "Star lit",
+      "initials": "SL",
+      "handle": "@starlit",
+      "selected": false,
+      "accentColor": "#FACC15"
+    },
+    {
+      "name": "Deeptirtha",
+      "initials": "D",
+      "handle": "@deeptirtha",
+      "selected": false,
+      "accentColor": "#34D399"
+    },
+    {
+      "name": "Ajay Bhatia",
+      "initials": "AB",
+      "handle": "@ajay.bhatia",
+      "selected": false,
+      "accentColor": "#FB923C"
+    }
+  ],
+  "steps": [
+    {
+      "id": "hook",
+      "scene": "hook",
+      "phaseLabel": "HOOK",
+      "title": "Pair Sum = 100 in O(n)?",
+      "caption": "Day 1/30: Sorted array mein target 100 dhundho — bina nested loop ke!",
+      "narration": "Day 1 of 30! Interviewer ne ek sorted array diya aur bola: do numbers dhundho jinka sum exact 100 ho. Nested loop lagaya toh direct reject!",
+      "weight": 1.15,
+      "sfx": "none",
+      "cellStates": {},
+      "pointers": [
+        { "id": "L", "label": "L", "index": 0, "prevIndex": 0, "position": "top" },
+        { "id": "R", "label": "R", "index": 6, "prevIndex": 6, "position": "top" }
+      ],
+      "expressionBadge": "Find pair with sum == 100",
+      "expressionTone": "neutral",
+      "activeLines": [1, 2]
+    },
+    {
+      "id": "brute_force",
+      "scene": "brute_force",
+      "phaseLabel": "BRUTE FORCE",
+      "title": "Nested Loop Checks Every Pair",
+      "caption": "Brute force: i aur j se saare pairs check karo — 21 comparisons!",
+      "narration": "Brute force mein har pair check karna padta hai. 10 plus 22, 10 plus 35, phir aage. Total n into n minus 1 by 2 checks — yani O of n square time.",
+      "weight": 1.25,
+      "sfx": "none",
+      "cellStates": { "0": "yellow", "1": "yellow" },
+      "pointers": [
+        { "id": "slow", "label": "i", "index": 0, "prevIndex": 0, "position": "top", "color": "#FACC15" },
+        { "id": "fast", "label": "j", "index": 1, "prevIndex": 1, "position": "top", "color": "#F87171" }
+      ],
+      "expressionBadge": "10 + 22 = 32 ≠ 100 (21 pairs!)",
+      "expressionTone": "red",
+      "activeLines": []
+    },
+    {
+      "id": "complexity_race",
+      "scene": "complexity_race",
+      "phaseLabel": "COMPLEXITY RACE",
+      "title": "O(n²) vs O(n) — Huge Gap",
+      "caption": "n = 10,000 ho toh brute force 5 crore ops, Two Pointers sirf 10,000!",
+      "narration": "Jab n 10 hazar hota hai, brute force 5 crore operations karta hai. Lekin Two Pointers sirf 10 hazar steps mein answer nikal deta hai!",
+      "weight": 1.25,
+      "sfx": "whoosh",
+      "expressionTone": "neutral",
+      "complexity": {
+        "title": "Operations Race",
+        "subtitle": "Finding pair sum on a sorted array",
+        "nLabel": "n = 10,000",
+        "bars": [
+          {
+            "label": "Brute Force",
+            "notation": "O(n²)",
+            "operations": 50000000,
+            "displayOps": "50,000,000 ops",
+            "ratio": 1.0,
+            "color": "#F87171",
+            "badge": "SLOW"
+          },
+          {
+            "label": "Two Pointers",
+            "notation": "O(n)",
+            "operations": 10000,
+            "displayOps": "10,000 ops",
+            "ratio": 0.14,
+            "color": "#34D399",
+            "badge": "5000× FASTER"
+          }
+        ]
+      },
+      "bullets": [
+        "Brute Force: O(n²) time, O(1) space — TLE on large inputs",
+        "Two Pointers: O(n) time, O(1) space — single pass!"
+      ]
+    },
+    {
+      "id": "opt_step1",
+      "scene": "optimal",
+      "phaseLabel": "STEP 1 / 4",
+      "title": "Sum Chhota Hai → Move L Right",
+      "caption": "10 + 88 = 98 < 100 → Left pointer L ko aage badhao (L += 1).",
+      "narration": "Ab Two Pointers start karo. L index 0 pe 10, R index 6 pe 88. Sum aaya 98, jo 100 se chhota hai. Sorted array hai, toh L ko right move karo.",
+      "weight": 1.2,
+      "sfx": "pop",
+      "cellStates": { "0": "yellow", "6": "yellow" },
+      "pointers": [
+        { "id": "L", "label": "L", "index": 0, "prevIndex": 0, "position": "top" },
+        { "id": "R", "label": "R", "index": 6, "prevIndex": 6, "position": "top" }
+      ],
+      "expressionBadge": "10 + 88 = 98 < 100  →  L += 1",
+      "expressionTone": "yellow",
+      "activeLines": [3, 4, 7, 8]
+    },
+    {
+      "id": "opt_step2",
+      "scene": "optimal",
+      "phaseLabel": "STEP 2 / 4",
+      "title": "Sum Bada Hai → Move R Left",
+      "caption": "22 + 88 = 110 > 100 → 10 discard, ab R ko peeche lao (R -= 1).",
+      "narration": "Ab L hai 22 aur R hai 88. Sum ho gaya 110, jo 100 se bada hai! Toh 88 ko discard karo aur R pointer ko left shift karo.",
+      "weight": 1.15,
+      "sfx": "pop",
+      "cellStates": { "0": "red", "1": "yellow", "6": "yellow" },
+      "pointers": [
+        { "id": "L", "label": "L", "index": 1, "prevIndex": 0, "position": "top" },
+        { "id": "R", "label": "R", "index": 6, "prevIndex": 6, "position": "top" }
+      ],
+      "expressionBadge": "22 + 88 = 110 > 100  →  R -= 1",
+      "expressionTone": "red",
+      "activeLines": [3, 4, 9, 10]
+    },
+    {
+      "id": "opt_step3",
+      "scene": "optimal",
+      "phaseLabel": "STEP 3 / 4",
+      "title": "Phir Chhota → Move L Right",
+      "caption": "22 + 65 = 87 < 100 → 22 aur 88 discard, ab L += 1!",
+      "narration": "Next check: 22 plus 65 equal to 87. Phir se target se kam! Toh 22 ko discard karke L ko ek step right badhao.",
+      "weight": 1.1,
+      "sfx": "pop",
+      "cellStates": { "0": "red", "1": "yellow", "5": "yellow", "6": "red" },
+      "pointers": [
+        { "id": "L", "label": "L", "index": 1, "prevIndex": 1, "position": "top" },
+        { "id": "R", "label": "R", "index": 5, "prevIndex": 6, "position": "top" }
+      ],
+      "expressionBadge": "22 + 65 = 87 < 100  →  L += 1",
+      "expressionTone": "yellow",
+      "activeLines": [3, 4, 7, 8]
+    },
+    {
+      "id": "opt_match",
+      "scene": "optimal",
+      "phaseLabel": "STEP 4 / 4 • MATCH",
+      "title": "Boom! Pair Found in 4 Steps",
+      "caption": "35 + 65 = 100 == Target → Return indices [2, 5]!",
+      "narration": "Aur ab L hai 35 aur R hai 65. 35 plus 65 exact 100! Boom — match mil gaya! Return indices 2 aur 5. Sirf 4 steps mein kaam done.",
+      "weight": 1.25,
+      "sfx": "match",
+      "cellStates": { "0": "red", "1": "red", "2": "green", "5": "green", "6": "red" },
+      "pointers": [
+        { "id": "L", "label": "L", "index": 2, "prevIndex": 1, "position": "top" },
+        { "id": "R", "label": "R", "index": 5, "prevIndex": 5, "position": "top" }
+      ],
+      "expressionBadge": "35 + 65 = 100 ✓  return [2, 5]",
+      "expressionTone": "green",
+      "activeLines": [4, 5, 6]
+    },
+    {
+      "id": "summary",
+      "scene": "summary",
+      "phaseLabel": "TAKEAWAY",
+      "title": "Golden Rule Yaad Rakho",
+      "caption": "Sorted array + Pair problem = Hamesha Two Pointers try karo!",
+      "narration": "Remember this rule: jab bhi sorted array aur pair sum dikhe, Two Pointers lagao. Time O of n, extra space O of 1.",
+      "weight": 0.95,
+      "sfx": "whoosh",
+      "cellStates": { "0": "dim", "1": "dim", "2": "green", "3": "dim", "4": "dim", "5": "green", "6": "dim" },
+      "pointers": [
+        { "id": "L", "label": "L", "index": 2, "prevIndex": 2, "position": "top" },
+        { "id": "R", "label": "R", "index": 5, "prevIndex": 5, "position": "top" }
+      ],
+      "expressionBadge": "Time: O(n)  •  Space: O(1)",
+      "expressionTone": "green",
+      "bullets": [
+        "Brute Force checked up to 21 pairs — O(n²)",
+        "Two Pointers solved it in 4 steps — O(n)"
+      ]
+    },
+    {
+      "id": "outro",
+      "scene": "outro",
+      "phaseLabel": "DAY 02 NEXT",
+      "title": "@stackbyankaj • ScriptWise",
+      "caption": "Follow @stackbyankaj for Day 2/30 & share this with your coding buddy!",
+      "narration": "Save kar lo interview revision ke liye, apne DSA buddy ko DM karo, aur follow @stackbyankaj for Day 2 of 30!",
+      "weight": 1.0,
+      "sfx": "pop",
+      "expressionTone": "neutral"
+    }
+  ],
+  "youtube": {
+    "title": "Day 1/30: Two Pointers (Pair Sum = 100) | O(n²) → O(n) #Shorts #DSA",
+    "description": "Day 1/30 of ScriptWise DSA Shorts by @stackbyankaj!\n\nLearn how Two Pointers turns a slow O(n²) nested loop into a lightning-fast O(n) time, O(1) space solution on sorted arrays.\n\nExample: nums = [10, 22, 35, 48, 52, 65, 88], target = 100\nAnswer: indices [2, 5] -> 35 + 65 = 100\n\nFollow @stackbyankaj for all 30 days of visual DSA in Hinglish!\n\n#Shorts #DSA #TwoPointers #Python #CodingInterview #LeetCode #ScriptWise #StackByAnkaj",
+    "tags": [
+      "two pointers",
+      "pair sum",
+      "two sum sorted",
+      "dsa in hinglish",
+      "coding interview",
+      "leetcode python",
+      "time complexity",
+      "O(n) vs O(n^2)",
+      "scriptwise",
+      "stackbyankaj",
+      "dsa shorts",
+      "programming shorts"
+    ],
+    "categoryId": "27"
+  },
+  "instagram": {
+    "caption": "Day 1/30: Two Pointers (Pair Sum = 100) 🚀\n\nNested loop O(n²) se direct O(n) single pass! Sorted array mein bas do pointers L aur R rakho:\n• sum < target → L += 1\n• sum > target → R -= 1\n• sum == target → Boom, return [L, R] ✅\n\nExample: [10, 22, 35, 48, 52, 65, 88] → 35 + 65 = 100 in just 4 steps!\n\nSave this for your next coding interview & send to your DSA buddy 👇\nFollow @stackbyankaj • ScriptWise\n\n#DSA #TwoPointers #CodingInterview #Python #LeetCode #HinglishTech #SoftwareEngineering #100DaysOfCode #ScriptWise #StackByAnkaj #TechReels"
+  }
+}

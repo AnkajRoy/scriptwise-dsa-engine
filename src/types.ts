@@ -1,0 +1,118 @@
+export type CellState = 'default' | 'yellow' | 'red' | 'green' | 'dim';
+
+export type PointerName = 'L' | 'R' | 'slow' | 'fast' | (string & {});
+
+export type PointerPosition = 'top' | 'bottom';
+
+export type SceneKind =
+  | 'hook'
+  | 'brute_force'
+  | 'complexity_race'
+  | 'optimal'
+  | 'summary'
+  | 'outro';
+
+export interface PointerSpec {
+  id: PointerName;
+  label: string;
+  index: number;
+  prevIndex?: number;
+  color?: string;
+  position?: PointerPosition;
+}
+
+export interface ComplexityBar {
+  label: string;
+  notation: string;
+  operations: number;
+  displayOps: string;
+  ratio: number; // 0..1 visual max length
+  color: string;
+  badge?: string;
+}
+
+export interface ComplexityConfig {
+  title: string;
+  subtitle?: string;
+  nLabel?: string;
+  bars: ComplexityBar[];
+}
+
+export interface CodeConfig {
+  filename: string;
+  language: 'python';
+  lines: string[];
+}
+
+export interface DmRecipient {
+  name: string;
+  initials: string;
+  handle?: string;
+  selected?: boolean;
+  accentColor: string;
+}
+
+export interface TimelineStep {
+  id: string;
+  scene: SceneKind;
+  phaseLabel: string;
+  title: string;
+  caption: string;
+  narration: string;
+  weight: number;
+  startSec: number;
+  endSec: number;
+  startFrame: number;
+  endFrame: number;
+  durationInFrames: number;
+  sfx?: 'none' | 'pop' | 'whoosh' | 'match';
+  // Visual payloads
+  arrayValues?: number[];
+  cellStates?: Record<string, CellState>;
+  pointers?: PointerSpec[];
+  expressionBadge?: string;
+  expressionTone?: 'neutral' | 'yellow' | 'red' | 'green';
+  activeLines?: number[]; // 1-based line numbers
+  complexity?: ComplexityConfig;
+  bullets?: string[];
+}
+
+export interface SfxEvent {
+  type: 'pop' | 'whoosh' | 'match';
+  timeSec: number;
+  frame: number;
+  stepId: string;
+}
+
+export interface TimelineAudio {
+  voFile: string | null;
+  sfxFile: string | null;
+  sampleRate: number;
+  sfxStartAfterSec: number;
+  mode: 'gemini-tts' | 'dry-run' | 'none';
+}
+
+export interface TimelineData {
+  version: string;
+  fps: number;
+  width: number;
+  height: number;
+  durationSec: number;
+  durationInFrames: number;
+  episode: {
+    id: string;
+    dayLabel: string;
+    series: string;
+    handle: string;
+    title: string;
+    subtitle: string;
+    target?: number;
+    array: number[];
+    code: CodeConfig;
+    outroRecipients: DmRecipient[];
+  };
+  audio: TimelineAudio;
+  pausesSec: number[];
+  sfxEvents: SfxEvent[];
+  steps: TimelineStep[];
+}

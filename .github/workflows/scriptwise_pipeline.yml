@@ -1,0 +1,174 @@
+name: ScriptWise Video Factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_path:
+        description: "Optional episode JSON path (e.g. queue/day01_two_pointers.json). Leave empty to poll Google Drive or use first queue file."
+        required: false
+        default: ""
+      publish_mode:
+        description: "Publish mode: review (YouTube private) or auto (YouTube public + IG Reel)"
+        required: false
+        type: choice
+        options:
+          - review
+          - auto
+        default: review
+  push:
+    paths:
+      - "queue/*.json"
+  schedule:
+    - cron: "*/30 * * * *"
+
+concurrency:
+  group: scriptwise-pipeline
+  cancel-in-progress: false
+
+env:
+  GDRIVE_QUEUE_FOLDER_ID: "1kArqw8wLCbyF4wR3iYVD8qZiHdvw3lrm"
+  GDRIVE_DONE_FOLDER_ID: "1E4sHOMi3YuEFqJnLxJYQNYajAG9g359E"
+  PUBLISH_MODE: ${{ github.event.inputs.publish_mode || vars.PUBLISH_MODE || 'review' }}
+
+jobs:
+  build-render-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Node dependencies & Remotion browser
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npx remotion browser ensure
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve episode JSON (push / manual / Google Drive queue)
+        id: episode
+        env:
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          INPUT_EPISODE: ${{ github.event.inputs.episode_path }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "found=false" >> "$GITHUB_OUTPUT"
+          echo "episode_path=" >> "$GITHUB_OUTPUT"
+          echo "drive_file_id=" >> "$GITHUB_OUTPUT"
+
+          # 1. Explicit manual input
+          if [ -n "$INPUT_EPISODE" ] && [ -f "$INPUT_EPISODE" ]; then
+            echo "Selected manual episode: $INPUT_EPISODE"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "episode_path=$INPUT_EPISODE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 2. Changed queue/*.json on push
+          if [ "$EVENT_NAME" = "push" ]; then
+            CHANGED=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'queue/*.json' | head -n 1 || true)
+            if [ -n "$CHANGED" ] && [ -f "$CHANGED" ]; then
+              echo "Selected pushed episode: $CHANGED"
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "episode_path=$CHANGED" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          # 3. Poll Google Drive ScriptWise_Queue if credentials secret is configured
+          if [ -n "${GOOGLE_DRIVE_CREDENTIALS:-}" ]; then
+            echo "Polling Google Drive ScriptWise_Queue ($GDRIVE_QUEUE_FOLDER_ID)..."
+            python3 scripts/gdrive_queue.py fetch --queue-folder-id "$GDRIVE_QUEUE_FOLDER_ID" --dest-dir queue
+            exit 0
+          fi
+
+          # 4. Fallback only for manual dispatch without Drive secret
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            FIRST=$(find queue -maxdepth 1 -name '*.json' | sort | head -n 1 || true)
+            if [ -n "$FIRST" ]; then
+              echo "No Drive secret configured; using fallback episode: $FIRST"
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "episode_path=$FIRST" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "No pending episode to process."
+
+      - name: Generate Hinglish TTS voiceover & synced timeline.json
+        if: steps.episode.outputs.found == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            python3 scripts/generate_audio_and_sync.py \
+              --episode "${{ steps.episode.outputs.episode_path }}" \
+              --output-dir public
+          else
+            echo "::warning::GEMINI_API_KEY not set; running dry-run preview timing."
+            python3 scripts/generate_audio_and_sync.py \
+              --episode "${{ steps.episode.outputs.episode_path }}" \
+              --output-dir public \
+              --dry-run
+          fi
+
+      - name: Render 1080x1920 @ 30fps MP4 with Remotion
+        if: steps.episode.outputs.found == 'true'
+        run: |
+          mkdir -p out
+          npx remotion render src/index.ts ScriptWiseShort out/scriptwise_short.mp4 --codec=h264
+
+      - name: Upload rendered MP4 backup artifact
+        if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/scriptwise_short.mp4') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: scriptwise-short-${{ github.run_number }}
+          path: |
+            out/scriptwise_short.mp4
+            public/timeline.json
+          retention-days: 30
+
+      - name: Publish to YouTube Shorts & Instagram Reels
+        id: publish
+        if: steps.episode.outputs.found == 'true'
+        env:
+          PUBLISH_MODE: ${{ env.PUBLISH_MODE }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+        run: |
+          python3 scripts/publish.py \
+            --episode "${{ steps.episode.outputs.episode_path }}" \
+            --video out/scriptwise_short.mp4
+
+      - name: Move completed episode to ScriptWise_Done on Google Drive
+        if: success() && steps.episode.outputs.drive_file_id != ''
+        env:
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+        run: |
+          python3 scripts/gdrive_queue.py complete \
+            --file-id "${{ steps.episode.outputs.drive_file_id }}" \
+            --queue-folder-id "$GDRIVE_QUEUE_FOLDER_ID" \
+            --done-folder-id "$GDRIVE_DONE_FOLDER_ID"

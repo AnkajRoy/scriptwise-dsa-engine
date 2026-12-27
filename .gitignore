@@ -1,0 +1,27 @@
+# Node / Remotion
+node_modules/
+out/
+dist/
+.remotion/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local secrets & env
+.env
+.env.*
+*.pem
+service-account.json
+credentials.json
+
+# Generated runtime media (override in CI)
+public/vo.wav
+public/sfx.wav
+
+# OS
+.DS_Store
+Thumbs.db
