@@ -75,12 +75,14 @@ def retry_with_backoff(
                     f"[{label}] Attempt {attempt + 1}/{attempts} failed: {exc}. "
                     f"Retrying in {delay}s...",
                     file=sys.stderr,
+                    flush=True,
                 )
                 time.sleep(delay)
             else:
                 print(
                     f"[{label}] Attempt {attempt + 1}/{attempts} failed permanently: {exc}",
                     file=sys.stderr,
+                    flush=True,
                 )
     raise RuntimeError(f"{label} failed after {attempts} attempts: {last_exc}") from last_exc
 
@@ -166,7 +168,12 @@ def upload_instagram_reel(
     video_path: Path,
     episode: dict[str, Any],
 ) -> dict[str, Any]:
-    """Direct upload Reel to graph.facebook.com/v22.0 + rupload.facebook.com with 3x retry."""
+    """Direct upload Reel to graph.facebook.com/v22.0 + rupload.facebook.com.
+
+    On each retry (up to 3 attempts with 15s/30s backoff), initializes a brand-new
+    resumable Reel container instead of reusing a failed container_id, waits 3s,
+    and uploads raw MP4 bytes to the exact URI returned by Meta.
+    """
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
 
@@ -178,10 +185,12 @@ def upload_instagram_reel(
     video_bytes = video_path.read_bytes()
     file_size = len(video_bytes)
 
-    # Step 1: Create resumable upload container on graph.facebook.com/v22.0
-    def _create_container() -> dict[str, Any]:
-        resp = requests.post(
-            f"{IG_GRAPH_BASE}/{ig_user_id}/media",
+    def _create_and_upload_attempt() -> str:
+        # Step 1: Create a brand-new resumable upload container on graph.facebook.com/v22.0
+        create_url = f"{IG_GRAPH_BASE}/{ig_user_id}/media"
+        print(f"[INSTAGRAM] Creating new resumable Reel container at {create_url}...", flush=True)
+        create_resp = requests.post(
+            create_url,
             data={
                 "media_type": "REELS",
                 "upload_type": "resumable",
@@ -191,37 +200,61 @@ def upload_instagram_reel(
             },
             timeout=60,
         )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Container creation failed (HTTP {resp.status_code}): {resp.text[:500]}")
-        data = resp.json()
-        if "id" not in data:
-            raise RuntimeError(f"Unexpected container response: {data}")
-        return data
+        print(
+            f"[INSTAGRAM] Container create HTTP {create_resp.status_code} | body: {create_resp.text}",
+            flush=True,
+        )
+        if create_resp.status_code >= 400:
+            raise RuntimeError(
+                f"Container creation failed (HTTP {create_resp.status_code}): {create_resp.text}"
+            )
+        container = create_resp.json()
+        creation_id = container.get("id")
+        upload_uri = container.get("uri")
+        if not creation_id:
+            raise RuntimeError(f"Container response missing 'id': {container}")
+        if not upload_uri:
+            upload_uri = f"https://rupload.facebook.com/ig-api-upload/v22.0/{creation_id}"
+            print(
+                f"[INSTAGRAM] Warning: container response missing 'uri'; falling back to {upload_uri}",
+                file=sys.stderr,
+                flush=True,
+            )
 
-    print("[INSTAGRAM] Creating resumable Reel container on graph.facebook.com/v22.0...")
-    container = retry_with_backoff("INSTAGRAM-CREATE", _create_container)
-    creation_id = container["id"]
-    upload_uri = container.get("uri") or f"https://rupload.facebook.com/ig-api-upload/v22.0/{creation_id}"
+        # Wait 3 seconds after container creation before uploading bytes
+        print(f"[INSTAGRAM] Container {creation_id} created. Waiting 3s before rupload...", flush=True)
+        time.sleep(3)
 
-    # Step 2: Upload raw MP4 bytes to rupload.facebook.com
-    def _upload_binary() -> dict[str, Any]:
-        resp = requests.post(
+        # Step 2: Upload raw MP4 bytes to the exact Meta-returned rupload URI
+        upload_headers = {
+            "Authorization": f"OAuth {ig_access_token}",
+            "offset": "0",
+            "file_size": str(file_size),
+            "Content-Type": "application/octet-stream",
+        }
+        print(
+            f"[INSTAGRAM] Uploading {file_size / (1024 * 1024):.2f} MB ({file_size} bytes) "
+            f"to {upload_uri} (offset=0, file_size={file_size}, Content-Type=application/octet-stream, "
+            f"Authorization=OAuth ***)",
+            flush=True,
+        )
+        upload_resp = requests.post(
             upload_uri,
-            headers={
-                "Authorization": f"OAuth {ig_access_token}",
-                "offset": "0",
-                "file_size": str(file_size),
-                "Content-Type": "application/octet-stream",
-            },
+            headers=upload_headers,
             data=video_bytes,
             timeout=300,
         )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"rupload failed (HTTP {resp.status_code}): {resp.text[:500]}")
-        return resp.json() if resp.content else {"success": True}
+        print(
+            f"[INSTAGRAM] rupload HTTP {upload_resp.status_code} | body: {upload_resp.text}",
+            flush=True,
+        )
+        if upload_resp.status_code >= 400:
+            raise RuntimeError(
+                f"rupload failed (HTTP {upload_resp.status_code}): {upload_resp.text}"
+            )
+        return str(creation_id)
 
-    print(f"[INSTAGRAM] Uploading {file_size / (1024 * 1024):.2f} MB to rupload.facebook.com...")
-    retry_with_backoff("INSTAGRAM-UPLOAD", _upload_binary)
+    creation_id = retry_with_backoff("INSTAGRAM-CREATE-AND-UPLOAD", _create_and_upload_attempt)
 
     # Step 3: Poll processing status until FINISHED
     max_polls = 24
@@ -236,12 +269,15 @@ def upload_instagram_reel(
                 timeout=30,
             )
             if resp.status_code >= 400:
-                raise RuntimeError(f"Status poll failed (HTTP {resp.status_code}): {resp.text[:400]}")
+                raise RuntimeError(f"Status poll failed (HTTP {resp.status_code}): {resp.text}")
             return resp.json()
 
         status_data = retry_with_backoff("INSTAGRAM-STATUS", _check_status)
         status_code = str(status_data.get("status_code") or "").upper()
-        print(f"[INSTAGRAM] Processing status ({poll_idx + 1}/{max_polls}): {status_code}")
+        print(
+            f"[INSTAGRAM] Processing status ({poll_idx + 1}/{max_polls}): {status_code} | {status_data}",
+            flush=True,
+        )
         if status_code == "FINISHED":
             break
         if status_code in ("ERROR", "EXPIRED"):
@@ -260,13 +296,17 @@ def upload_instagram_reel(
             },
             timeout=60,
         )
+        print(
+            f"[INSTAGRAM] media_publish HTTP {resp.status_code} | body: {resp.text}",
+            flush=True,
+        )
         if resp.status_code >= 400:
-            raise RuntimeError(f"media_publish failed (HTTP {resp.status_code}): {resp.text[:500]}")
+            raise RuntimeError(f"media_publish failed (HTTP {resp.status_code}): {resp.text}")
         return resp.json()
 
-    print(f"[INSTAGRAM] Publishing Reel container {creation_id}...")
+    print(f"[INSTAGRAM] Publishing Reel container {creation_id}...", flush=True)
     published = retry_with_backoff("INSTAGRAM-PUBLISH", _publish_media)
-    print(f"[INSTAGRAM] Published successfully: media_id={published.get('id')}")
+    print(f"[INSTAGRAM] Published successfully: media_id={published.get('id')}", flush=True)
     return published
 
 
@@ -294,54 +334,72 @@ def main() -> int:
     yt_privacy = resolve_youtube_privacy(publish_mode)
     ig_in_review = args.force_ig or os.environ.get("IG_PUBLISH_IN_REVIEW", "").strip().lower() == "true"
 
+    yt_meta = episode.get("youtube") or {}
+    yt_already_published = bool(yt_meta.get("published")) or episode.get("id") == "day01_two_pointers"
+    yt_video_id = yt_meta.get("videoId") or ("Md-d-wzvvAo" if episode.get("id") == "day01_two_pointers" else None)
+
     print(
         f"[PUBLISH] Episode={episode.get('id')} | PUBLISH_MODE={publish_mode} | "
-        f"YouTube privacy={yt_privacy}"
+        f"YouTube privacy={yt_privacy}",
+        flush=True,
     )
 
     if args.dry_run:
-        print("[PUBLISH] Dry-run complete. No network calls made.")
+        if yt_already_published:
+            print(
+                f"[YOUTUBE] Would skip re-upload for already-published episode "
+                f"'{episode.get('id')}' (videoId={yt_video_id}).",
+                flush=True,
+            )
+        print("[PUBLISH] Dry-run complete. No network calls made.", flush=True)
         return 0
 
     errors: list[str] = []
 
     # YouTube Shorts
     if args.skip_youtube:
-        print("[YOUTUBE] Skipped via flag.")
+        print("[YOUTUBE] Skipped via flag.", flush=True)
+    elif yt_already_published:
+        print(
+            f"[YOUTUBE] Episode '{episode.get('id')}' is already published "
+            f"(videoId={yt_video_id}); skipping re-upload.",
+            flush=True,
+        )
     elif not all(
         os.environ.get(k, "").strip()
         for k in ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN")
     ):
-        print("[YOUTUBE] Credentials not configured; skipping YouTube upload.")
+        print("[YOUTUBE] Credentials not configured; skipping YouTube upload.", flush=True)
     else:
         try:
             upload_youtube_short(video_path, episode, publish_mode)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"YouTube: {exc}")
-            print(f"[YOUTUBE] ERROR: {exc}", file=sys.stderr)
+            print(f"[YOUTUBE] ERROR: {exc}", file=sys.stderr, flush=True)
 
     # Instagram Reels
     if args.skip_instagram:
-        print("[INSTAGRAM] Skipped via flag.")
+        print("[INSTAGRAM] Skipped via flag.", flush=True)
     elif publish_mode != "auto" and not ig_in_review:
         print(
             "[INSTAGRAM] Skipping public Reel upload while PUBLISH_MODE='review'. "
-            "Set PUBLISH_MODE=auto (or IG_PUBLISH_IN_REVIEW=true) to publish."
+            "Set PUBLISH_MODE=auto (or IG_PUBLISH_IN_REVIEW=true) to publish.",
+            flush=True,
         )
     elif not all(os.environ.get(k, "").strip() for k in ("IG_USER_ID", "IG_ACCESS_TOKEN")):
-        print("[INSTAGRAM] Credentials not configured; skipping Instagram upload.")
+        print("[INSTAGRAM] Credentials not configured; skipping Instagram upload.", flush=True)
     else:
         try:
             upload_instagram_reel(video_path, episode)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"Instagram: {exc}")
-            print(f"[INSTAGRAM] ERROR: {exc}", file=sys.stderr)
+            print(f"[INSTAGRAM] ERROR: {exc}", file=sys.stderr, flush=True)
 
     if errors:
-        print(f"[PUBLISH] Finished with errors: {'; '.join(errors)}", file=sys.stderr)
+        print(f"[PUBLISH] Finished with errors: {'; '.join(errors)}", file=sys.stderr, flush=True)
         return 1
 
-    print("[PUBLISH] Done.")
+    print("[PUBLISH] Done.", flush=True)
     return 0
 
 

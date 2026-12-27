@@ -15,6 +15,11 @@ on:
           - review
           - auto
         default: review
+      skip_youtube:
+        description: "Skip YouTube upload (e.g. when retrying Instagram only)"
+        required: false
+        type: boolean
+        default: false
   push:
     paths:
       - "queue/*.json"
@@ -64,7 +69,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Resolve episode JSON (push / manual / Google Drive queue)
+      - name: Resolve episode JSON (Google Drive queue first)
         id: episode
         env:
           GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
@@ -75,45 +80,38 @@ jobs:
           echo "found=false" >> "$GITHUB_OUTPUT"
           echo "episode_path=" >> "$GITHUB_OUTPUT"
           echo "drive_file_id=" >> "$GITHUB_OUTPUT"
+          echo "drive_files_found=0" >> "$GITHUB_OUTPUT"
 
-          # 1. Explicit manual input
+          # 1. Explicit manual input overrides queue polling
           if [ -n "$INPUT_EPISODE" ] && [ -f "$INPUT_EPISODE" ]; then
-            echo "Selected manual episode: $INPUT_EPISODE"
+            echo "Selected explicit manual episode: $INPUT_EPISODE"
             echo "found=true" >> "$GITHUB_OUTPUT"
             echo "episode_path=$INPUT_EPISODE" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # 2. Changed queue/*.json on push
+          # 2. Poll Google Drive ScriptWise_Queue FIRST whenever credentials are set
+          if [ -n "${GOOGLE_DRIVE_CREDENTIALS:-}" ]; then
+            echo "GOOGLE_DRIVE_CREDENTIALS is configured. Polling ScriptWise_Queue ($GDRIVE_QUEUE_FOLDER_ID) first..."
+            python3 scripts/gdrive_queue.py fetch --queue-folder-id "$GDRIVE_QUEUE_FOLDER_ID" --dest-dir queue
+            echo "Finished polling Google Drive (no fallback to day01_two_pointers)."
+            exit 0
+          fi
+
+          echo "::warning::GOOGLE_DRIVE_CREDENTIALS secret is not configured; cannot poll ScriptWise_Queue."
+
+          # 3. Only when Drive credentials are absent: check newly added/modified queue/*.json on push
           if [ "$EVENT_NAME" = "push" ]; then
             CHANGED=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'queue/*.json' | head -n 1 || true)
             if [ -n "$CHANGED" ] && [ -f "$CHANGED" ]; then
-              echo "Selected pushed episode: $CHANGED"
+              echo "Selected pushed episode (Drive secret not set): $CHANGED"
               echo "found=true" >> "$GITHUB_OUTPUT"
               echo "episode_path=$CHANGED" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           fi
 
-          # 3. Poll Google Drive ScriptWise_Queue if credentials secret is configured
-          if [ -n "${GOOGLE_DRIVE_CREDENTIALS:-}" ]; then
-            echo "Polling Google Drive ScriptWise_Queue ($GDRIVE_QUEUE_FOLDER_ID)..."
-            python3 scripts/gdrive_queue.py fetch --queue-folder-id "$GDRIVE_QUEUE_FOLDER_ID" --dest-dir queue
-            exit 0
-          fi
-
-          # 4. Fallback only for manual dispatch without Drive secret
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            FIRST=$(find queue -maxdepth 1 -name '*.json' | sort | head -n 1 || true)
-            if [ -n "$FIRST" ]; then
-              echo "No Drive secret configured; using fallback episode: $FIRST"
-              echo "found=true" >> "$GITHUB_OUTPUT"
-              echo "episode_path=$FIRST" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-
-          echo "No pending episode to process."
+          echo "No pending episode to process (not falling back to day01_two_pointers)."
 
       - name: Generate Hinglish TTS voiceover & synced timeline.json
         if: steps.episode.outputs.found == 'true'
@@ -153,15 +151,21 @@ jobs:
         if: steps.episode.outputs.found == 'true'
         env:
           PUBLISH_MODE: ${{ env.PUBLISH_MODE }}
+          SKIP_YOUTUBE: ${{ github.event.inputs.skip_youtube || 'false' }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
         run: |
+          EXTRA_ARGS=""
+          if [ "$SKIP_YOUTUBE" = "true" ]; then
+            EXTRA_ARGS="--skip-youtube"
+          fi
           python3 scripts/publish.py \
             --episode "${{ steps.episode.outputs.episode_path }}" \
-            --video out/scriptwise_short.mp4
+            --video out/scriptwise_short.mp4 \
+            $EXTRA_ARGS
 
       - name: Move completed episode to ScriptWise_Done on Google Drive
         if: success() && steps.episode.outputs.drive_file_id != ''

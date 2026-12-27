@@ -46,33 +46,57 @@ def cmd_fetch(queue_folder_id: str, dest_dir: Path) -> int:
     from googleapiclient.http import MediaIoBaseDownload
 
     service = build_drive_service()
-    query = (
-        f"'{queue_folder_id}' in parents and trashed = false "
-        "and (mimeType = 'application/json' or name contains '.json')"
-    )
+    query = f"'{queue_folder_id}' in parents and trashed = false"
     results = (
         service.files()
         .list(
             q=query,
-            pageSize=20,
+            pageSize=50,
             orderBy="createdTime asc",
             fields="files(id, name, mimeType, createdTime)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
         )
         .execute()
     )
-    files = [f for f in results.get("files", []) if f["name"].endswith(".json")]
-    if not files:
-        print("[GDRIVE] No pending JSON episodes found in ScriptWise_Queue.")
-        write_github_output({"found": "false", "episode_path": "", "drive_file_id": ""})
+    all_files = results.get("files", [])
+    json_files = [
+        f
+        for f in all_files
+        if str(f.get("name", "")).lower().endswith(".json")
+        or f.get("mimeType") == "application/json"
+    ]
+    print(
+        f"[GDRIVE] Polled ScriptWise_Queue ({queue_folder_id}): "
+        f"{len(all_files)} total file(s) found, {len(json_files)} pending JSON episode(s).",
+        flush=True,
+    )
+    if all_files:
+        for idx, item in enumerate(all_files, start=1):
+            print(
+                f"[GDRIVE]   {idx}. {item.get('name')} (id={item.get('id')}, mimeType={item.get('mimeType')})",
+                flush=True,
+            )
+
+    if not json_files:
+        print("[GDRIVE] No pending JSON episodes found in ScriptWise_Queue.", flush=True)
+        write_github_output(
+            {
+                "found": "false",
+                "episode_path": "",
+                "drive_file_id": "",
+                "drive_files_found": str(len(json_files)),
+            }
+        )
         return 0
 
-    chosen = files[0]
+    chosen = json_files[0]
     file_id = chosen["id"]
     file_name = Path(chosen["name"]).name
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / file_name
 
-    request = service.files().get_media(fileId=file_id)
+    request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
     buf = io.BytesIO()
     downloader = MediaIoBaseDownload(buf, request)
     done = False
@@ -80,13 +104,14 @@ def cmd_fetch(queue_folder_id: str, dest_dir: Path) -> int:
         _, done = downloader.next_chunk()
 
     dest_path.write_bytes(buf.getvalue())
-    print(f"[GDRIVE] Downloaded '{file_name}' (id={file_id}) -> {dest_path}")
+    print(f"[GDRIVE] Downloaded '{file_name}' (id={file_id}) -> {dest_path}", flush=True)
     write_github_output(
         {
             "found": "true",
             "episode_path": str(dest_path),
             "drive_file_id": file_id,
             "drive_file_name": file_name,
+            "drive_files_found": str(len(json_files)),
         }
     )
     return 0
@@ -94,7 +119,11 @@ def cmd_fetch(queue_folder_id: str, dest_dir: Path) -> int:
 
 def cmd_complete(file_id: str, queue_folder_id: str, done_folder_id: str) -> int:
     service = build_drive_service()
-    file_meta = service.files().get(fileId=file_id, fields="parents,name").execute()
+    file_meta = (
+        service.files()
+        .get(fileId=file_id, fields="parents,name", supportsAllDrives=True)
+        .execute()
+    )
     parents = ",".join(file_meta.get("parents") or [queue_folder_id])
     updated = (
         service.files()
@@ -103,12 +132,14 @@ def cmd_complete(file_id: str, queue_folder_id: str, done_folder_id: str) -> int
             addParents=done_folder_id,
             removeParents=parents,
             fields="id, name, parents",
+            supportsAllDrives=True,
         )
         .execute()
     )
     print(
         f"[GDRIVE] Moved '{updated.get('name')}' ({file_id}) "
-        f"from ScriptWise_Queue to ScriptWise_Done ({done_folder_id})."
+        f"from ScriptWise_Queue to ScriptWise_Done ({done_folder_id}).",
+        flush=True,
     )
     return 0
 

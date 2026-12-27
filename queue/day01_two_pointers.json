@@ -267,7 +267,9 @@
       "dsa shorts",
       "programming shorts"
     ],
-    "categoryId": "27"
+    "categoryId": "27",
+    "published": true,
+    "videoId": "Md-d-wzvvAo"
   },
   "instagram": {
     "caption": "Day 1/30: Two Pointers (Pair Sum = 100) 🚀\n\nNested loop O(n²) se direct O(n) single pass! Sorted array mein bas do pointers L aur R rakho:\n• sum < target → L += 1\n• sum > target → R -= 1\n• sum == target → Boom, return [L, R] ✅\n\nExample: [10, 22, 35, 48, 52, 65, 88] → 35 + 65 = 100 in just 4 steps!\n\nSave this for your next coding interview & send to your DSA buddy 👇\nFollow @stackbyankaj • ScriptWise\n\n#DSA #TwoPointers #CodingInterview #Python #LeetCode #HinglishTech #SoftwareEngineering #100DaysOfCode #ScriptWise #StackByAnkaj #TechReels"
