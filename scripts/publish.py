@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -25,7 +26,21 @@ import requests
 
 IG_GRAPH_BASE = "https://graph.facebook.com/v22.0"
 IG_RETRY_BACKOFFS = (15, 30)  # 3 total attempts with 15s / 30s backoff
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 T = TypeVar("T")
+
+
+def sanitize_youtube_text(text: str, max_len: int) -> str:
+    """Sanitize title/description for YouTube Data API v3 (rejects '<' and '>')."""
+    cleaned = str(text or "")
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = cleaned.replace("->", "→").replace("<=", "≤").replace(">=", "≥")
+    cleaned = cleaned.replace("<", "lt").replace(">", "gt")
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+    cleaned = cleaned.strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip()
+    return cleaned
 
 
 def resolve_youtube_privacy(publish_mode: str) -> str:
@@ -93,11 +108,12 @@ def upload_youtube_short(
     title = str(yt_meta.get("title") or episode.get("title") or "ScriptWise DSA Short")
     if "#shorts" not in title.lower():
         title = f"{title} #Shorts"
-    title = title[:100]
+    title = sanitize_youtube_text(title, 100)
 
     description = str(yt_meta.get("description") or "")
     if "#shorts" not in description.lower():
         description = f"{description}\n\n#Shorts".strip()
+    description = sanitize_youtube_text(description, 4900)
 
     tags = list(yt_meta.get("tags") or ["DSA", "Coding", "Shorts", "ScriptWise"])
     category_id = str(yt_meta.get("categoryId") or "27")

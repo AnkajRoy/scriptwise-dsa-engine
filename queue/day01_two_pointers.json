@@ -252,7 +252,7 @@
   ],
   "youtube": {
     "title": "Day 1/30: Two Pointers (Pair Sum = 100) | O(n²) → O(n) #Shorts #DSA",
-    "description": "Day 1/30 of ScriptWise DSA Shorts by @stackbyankaj!\n\nLearn how Two Pointers turns a slow O(n²) nested loop into a lightning-fast O(n) time, O(1) space solution on sorted arrays.\n\nExample: nums = [10, 22, 35, 48, 52, 65, 88], target = 100\nAnswer: indices [2, 5] -> 35 + 65 = 100\n\nFollow @stackbyankaj for all 30 days of visual DSA in Hinglish!\n\n#Shorts #DSA #TwoPointers #Python #CodingInterview #LeetCode #ScriptWise #StackByAnkaj",
+    "description": "Day 1/30 of ScriptWise DSA Shorts by @stackbyankaj!\n\nLearn how Two Pointers turns a slow O(n²) nested loop into a lightning-fast O(n) time, O(1) space solution on sorted arrays.\n\nExample: nums = [10, 22, 35, 48, 52, 65, 88], target = 100\nAnswer: indices [2, 5] → 35 + 65 = 100\n\nFollow @stackbyankaj for all 30 days of visual DSA in Hinglish!\n\n#Shorts #DSA #TwoPointers #Python #CodingInterview #LeetCode #ScriptWise #StackByAnkaj",
     "tags": [
       "two pointers",
       "pair sum",
