@@ -219,7 +219,9 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
                 title={
                   timeline.episode.target !== undefined
                     ? `SORTED ARRAY • TARGET = ${timeline.episode.target}`
-                    : 'SORTED ARRAY'
+                    : arrayValues.some((v) => typeof v === 'string')
+                      ? 'INPUT STRING'
+                      : 'SORTED ARRAY'
                 }
               />
 

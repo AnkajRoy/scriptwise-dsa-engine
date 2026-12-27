@@ -181,7 +181,12 @@ def upload_instagram_reel(
         raise RuntimeError("Missing Instagram credentials (IG_USER_ID / IG_ACCESS_TOKEN).")
 
     ig_meta = episode.get("instagram") or {}
-    caption = str(ig_meta.get("caption") or episode.get("title") or "ScriptWise DSA")
+    caption = str(
+        ig_meta.get("caption")
+        or episode.get("caption")
+        or episode.get("title")
+        or "ScriptWise DSA"
+    )
     video_bytes = video_path.read_bytes()
     file_size = len(video_bytes)
 

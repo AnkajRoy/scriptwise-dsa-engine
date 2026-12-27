@@ -401,6 +401,339 @@ def build_dry_run_duration(steps: list[dict[str, Any]]) -> float:
     return round(max(24.0, total_words / 2.6 + len(steps) * 0.45), 2)
 
 
+_RECIPIENT_COLORS = ("#38BDF8", "#818CF8", "#F472B6", "#FACC15", "#34D399", "#FB923C")
+
+
+def _make_initials(name: str) -> str:
+    parts = [p for p in re.split(r"\s+", name.strip()) if p]
+    if not parts:
+        return "?"
+    if len(parts) == 1:
+        return parts[0][0].upper()
+    return (parts[0][0] + parts[-1][0]).upper()
+
+
+def _normalize_code(raw_code: Any) -> dict[str, Any]:
+    if isinstance(raw_code, dict):
+        return {
+            "filename": raw_code.get("filename", "solution.py"),
+            "language": raw_code.get("language", "python"),
+            "lines": list(raw_code.get("lines") or []),
+        }
+    if isinstance(raw_code, list):
+        return {
+            "filename": "solution.py",
+            "language": "python",
+            "lines": [str(line) for line in raw_code],
+        }
+    return {"filename": "solution.py", "language": "python", "lines": []}
+
+
+def _normalize_recipients(raw_episode: dict[str, Any]) -> list[dict[str, Any]]:
+    if raw_episode.get("outroRecipients"):
+        return list(raw_episode["outroRecipients"])
+    outro = raw_episode.get("outro") or {}
+    friends = outro.get("share_friends") or []
+    selected = str(outro.get("selected_friend") or "").strip().lower()
+    if not friends:
+        return []
+    recipients: list[dict[str, Any]] = []
+    for idx, name in enumerate(friends):
+        label = str(name).strip()
+        recipients.append(
+            {
+                "name": label,
+                "initials": _make_initials(label),
+                "selected": label.lower() == selected,
+                "accentColor": _RECIPIENT_COLORS[idx % len(_RECIPIENT_COLORS)],
+            }
+        )
+    return recipients
+
+
+def _build_complexity_config(raw_complexity: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_complexity, dict):
+        return None
+    if "bars" in raw_complexity:
+        return raw_complexity
+    naive = raw_complexity.get("naive") or {}
+    optimal = raw_complexity.get("optimal") or {}
+    if not naive and not optimal:
+        return None
+    bars: list[dict[str, Any]] = []
+    if naive:
+        time_lbl = naive.get("time", "O(n)")
+        space_lbl = naive.get("space", "O(n)")
+        bars.append(
+            {
+                "label": naive.get("label", "Naive"),
+                "notation": f"{time_lbl} / {space_lbl}",
+                "operations": 10000,
+                "displayOps": f"Space {space_lbl}",
+                "ratio": 1.0,
+                "color": "#F87171",
+                "badge": "EXTRA MEM" if "n" in str(space_lbl) else "SLOWER",
+            }
+        )
+    if optimal:
+        time_lbl = optimal.get("time", "O(n)")
+        space_lbl = optimal.get("space", "O(1)")
+        bars.append(
+            {
+                "label": optimal.get("label", "Optimal"),
+                "notation": f"{time_lbl} / {space_lbl}",
+                "operations": 1,
+                "displayOps": f"Space {space_lbl}",
+                "ratio": 0.18,
+                "color": "#34D399",
+                "badge": "OPTIMAL",
+            }
+        )
+    return {
+        "title": "Complexity Comparison",
+        "subtitle": "Time & Space trade-off",
+        "bars": bars,
+    }
+
+
+def _infer_active_lines(step: dict[str, Any], code_lines: list[str]) -> list[int]:
+    if step.get("activeLines") is not None:
+        return list(step["activeLines"])
+    if not code_lines:
+        return []
+    sid = str(step.get("id", "")).lower()
+    status = str(step.get("status", "")).lower()
+    n = len(code_lines)
+    if sid == "hook":
+        return [1]
+    if sid == "setup":
+        return [i for i in (1, 2) if i <= n]
+    if status == "match" and sid == "done":
+        return [n]
+    if status == "match":
+        return [i for i in (3, 4, 6, 7) if i <= n]
+    if status == "compare":
+        return [i for i in (3, 4) if i <= n]
+    return [1]
+
+
+def normalize_episode(raw_episode: dict[str, Any]) -> dict[str, Any]:
+    """Normalize either the full day01 schema or the compact Drive queue schema (day02+)."""
+    ep = dict(raw_episode)
+    outro = ep.get("outro") if isinstance(ep.get("outro"), dict) else {}
+
+    # Derive dayLabel cleanly (supports both 'dayLabel' string and numeric 'day')
+    if not ep.get("dayLabel"):
+        day_num = ep.get("day")
+        if day_num is not None:
+            try:
+                ep["dayLabel"] = f"DAY {int(day_num):02d}/30"
+            except (TypeError, ValueError):
+                ep["dayLabel"] = str(day_num)
+        else:
+            m = re.search(r"day\s*0*(\d+)", str(ep.get("id", "")), re.IGNORECASE)
+            ep["dayLabel"] = f"DAY {int(m.group(1)):02d}/30" if m else "SCRIPTWISE"
+
+    ep["id"] = str(ep.get("id") or "episode")
+    ep["series"] = str(ep.get("series") or outro.get("brand") or "ScriptWise")
+    ep["handle"] = str(ep.get("handle") or outro.get("handle") or "@stackbyankaj")
+    ep["title"] = str(ep.get("title") or ep["id"])
+
+    if not ep.get("subtitle"):
+        comp = ep.get("complexity")
+        if isinstance(comp, dict) and isinstance(comp.get("optimal"), dict):
+            opt = comp["optimal"]
+            ep["subtitle"] = f"Time {opt.get('time', 'O(n)')} • Space {opt.get('space', 'O(1)')}"
+        else:
+            ep["subtitle"] = str(ep.get("series", ""))
+
+    ep["code"] = _normalize_code(ep.get("code"))
+    ep["outroRecipients"] = _normalize_recipients(ep)
+
+    # Extract pointer metadata (e.g. L/R colors from top-level 'pointers')
+    ptr_defs = ep.get("pointers") if isinstance(ep.get("pointers"), list) else []
+    ptr_colors: dict[str, str] = {}
+    for p in ptr_defs:
+        if isinstance(p, dict) and p.get("name"):
+            ptr_colors[str(p["name"])] = str(p.get("color") or "#38BDF8")
+
+    array_vals = ep.get("array") or []
+    code_lines = ep["code"]["lines"]
+    complexity_cfg = _build_complexity_config(ep.get("complexity"))
+
+    raw_steps = ep.get("steps") or []
+    norm_steps: list[dict[str, Any]] = []
+    prev_left: int | None = None
+    prev_right: int | None = None
+    matched_indices: set[int] = set()
+
+    for idx, raw_step in enumerate(raw_steps):
+        s = dict(raw_step)
+        sid = str(s.get("id") or f"step_{idx + 1}")
+        status = str(s.get("status") or "").lower()
+        narration = str(s.get("narration") or s.get("caption") or "").strip()
+        badge = str(s.get("badge") or s.get("expressionBadge") or "")
+
+        # Already full-schema step? Preserve fields and fill missing defaults.
+        if "scene" in s and "phaseLabel" in s and "title" in s and "caption" in s:
+            s.setdefault("narration", narration)
+            s.setdefault("expressionTone", "neutral")
+            norm_steps.append(s)
+            continue
+
+        # Map compact step schema -> Remotion scene
+        if sid == "outro" or status == "done":
+            scene = "outro"
+        elif sid == "hook":
+            scene = "hook"
+        elif "complex" in sid:
+            scene = "complexity_race"
+        elif sid == "done":
+            scene = "summary"
+        else:
+            scene = "optimal"
+
+        left = s.get("left")
+        right = s.get("right")
+        if left is not None:
+            left = int(left)
+        if right is not None:
+            right = int(right)
+
+        # Build pointers with smooth prevIndex gliding
+        pointers: list[dict[str, Any]] = []
+        if s.get("pointers"):
+            pointers = list(s["pointers"])
+        elif left is not None or right is not None:
+            if left is not None:
+                pointers.append(
+                    {
+                        "id": "L",
+                        "label": "L",
+                        "index": left,
+                        "prevIndex": prev_left if prev_left is not None else left,
+                        "color": ptr_colors.get("L", "#38BDF8"),
+                        "position": "top",
+                    }
+                )
+            if right is not None:
+                pointers.append(
+                    {
+                        "id": "R",
+                        "label": "R",
+                        "index": right,
+                        "prevIndex": prev_right if prev_right is not None else right,
+                        "color": ptr_colors.get("R", "#F472B6"),
+                        "position": "top",
+                    }
+                )
+
+        # Build cellStates
+        cell_states: dict[str, str] = {}
+        if s.get("cellStates"):
+            cell_states = dict(s["cellStates"])
+        else:
+            for mi in matched_indices:
+                cell_states[str(mi)] = "green"
+            if status == "compare":
+                if left is not None:
+                    cell_states[str(left)] = "yellow"
+                if right is not None:
+                    cell_states[str(right)] = "yellow"
+            elif status == "match":
+                if sid == "done" and array_vals:
+                    for i in range(len(array_vals)):
+                        cell_states[str(i)] = "green"
+                        matched_indices.add(i)
+                else:
+                    if left is not None:
+                        cell_states[str(left)] = "green"
+                        matched_indices.add(left)
+                    if right is not None:
+                        cell_states[str(right)] = "green"
+                        matched_indices.add(right)
+            elif status == "discard":
+                if left is not None:
+                    cell_states[str(left)] = "red"
+                if right is not None:
+                    cell_states[str(right)] = "red"
+
+        tone_map = {
+            "match": "green",
+            "done": "green",
+            "compare": "yellow",
+            "discard": "red",
+            "idle": "neutral",
+        }
+        expression_tone = s.get("expressionTone") or tone_map.get(status, "neutral")
+
+        if s.get("sfx") is not None:
+            sfx = s["sfx"]
+        elif scene == "hook" or status == "idle":
+            sfx = "none"
+        elif scene == "complexity_race":
+            sfx = "whoosh"
+        elif status == "match":
+            sfx = "match"
+        else:
+            sfx = "pop"
+
+        phase_label = (
+            str(s.get("phaseLabel"))
+            if s.get("phaseLabel")
+            else ("DAY NEXT" if scene == "outro" else sid.replace("_", " ").upper())
+        )
+        step_title = str(s.get("title") or (ep["title"] if scene == "hook" else badge or phase_label))
+        caption = str(s.get("caption") or narration)
+
+        norm_step: dict[str, Any] = {
+            "id": sid,
+            "scene": scene,
+            "phaseLabel": phase_label,
+            "title": step_title,
+            "caption": caption,
+            "narration": narration,
+            "weight": s.get("weight"),
+            "sfx": sfx,
+            "cellStates": cell_states,
+            "pointers": pointers,
+            "expressionBadge": badge or None,
+            "expressionTone": expression_tone,
+            "activeLines": _infer_active_lines(s, code_lines),
+        }
+        if scene == "complexity_race" and complexity_cfg:
+            norm_step["complexity"] = complexity_cfg
+            comp = ep.get("complexity") or {}
+            bullets: list[str] = []
+            if isinstance(comp.get("naive"), dict):
+                n_item = comp["naive"]
+                bullets.append(
+                    f"{n_item.get('label', 'Naive')}: Time {n_item.get('time', '')}, Space {n_item.get('space', '')}"
+                )
+            if isinstance(comp.get("optimal"), dict):
+                o_item = comp["optimal"]
+                bullets.append(
+                    f"{o_item.get('label', 'Optimal')}: Time {o_item.get('time', '')}, Space {o_item.get('space', '')}"
+                )
+            if bullets:
+                norm_step["bullets"] = bullets
+        elif scene == "summary" and isinstance(ep.get("complexity"), dict):
+            opt = ep["complexity"].get("optimal") or {}
+            if isinstance(opt, dict):
+                norm_step["bullets"] = [
+                    f"Time: {opt.get('time', 'O(n)')}  •  Space: {opt.get('space', 'O(1)')}",
+                ]
+
+        norm_steps.append(norm_step)
+        if left is not None:
+            prev_left = left
+        if right is not None:
+            prev_right = right
+
+    ep["steps"] = norm_steps
+    return ep
+
+
 def build_timeline_payload(
     episode: dict[str, Any],
     mapped_steps: list[dict[str, Any]],
@@ -412,6 +745,7 @@ def build_timeline_payload(
     vo_file: str | None,
     sfx_file: str | None,
     mode: str,
+    sfx_start_after_sec: float = SFX_START_AFTER_SEC,
 ) -> dict[str, Any]:
     return {
         "version": "1.0.0",
@@ -421,22 +755,22 @@ def build_timeline_payload(
         "durationSec": round(duration_sec, 4),
         "durationInFrames": total_frames,
         "episode": {
-            "id": episode["id"],
-            "dayLabel": episode["dayLabel"],
+            "id": episode.get("id", "episode"),
+            "dayLabel": episode.get("dayLabel", "SCRIPTWISE"),
             "series": episode.get("series", "ScriptWise"),
             "handle": episode.get("handle", "@stackbyankaj"),
-            "title": episode["title"],
+            "title": episode.get("title", "ScriptWise DSA Short"),
             "subtitle": episode.get("subtitle", ""),
             "target": episode.get("target"),
             "array": episode.get("array", []),
-            "code": episode.get("code", {"filename": "solution.py", "language": "python", "lines": []}),
+            "code": _normalize_code(episode.get("code")),
             "outroRecipients": episode.get("outroRecipients", []),
         },
         "audio": {
             "voFile": vo_file,
             "sfxFile": sfx_file,
             "sampleRate": sample_rate,
-            "sfxStartAfterSec": SFX_START_AFTER_SEC,
+            "sfxStartAfterSec": sfx_start_after_sec,
             "mode": mode,
         },
         "pausesSec": pauses_sec,
@@ -461,7 +795,7 @@ def main() -> int:
         action="store_true",
         help="Emit only timeline.json with voFile/sfxFile set to null (useful for committed fallback)",
     )
-    parser.add_argument("--voice", default=GEMINI_VOICE_NAME, help="Gemini TTS voice name")
+    parser.add_argument("--voice", default=None, help="Gemini TTS voice name (defaults to episode.voice or Charon)")
     args = parser.parse_args()
 
     episode_path = Path(args.episode)
@@ -469,11 +803,17 @@ def main() -> int:
         print(f"ERROR: Episode file not found: {episode_path}", file=sys.stderr)
         return 1
 
-    episode = json.loads(episode_path.read_text(encoding="utf-8"))
+    raw_episode = json.loads(episode_path.read_text(encoding="utf-8"))
+    episode = normalize_episode(raw_episode)
     steps: list[dict[str, Any]] = episode.get("steps") or []
     if not steps:
         print("ERROR: Episode JSON has no steps.", file=sys.stderr)
         return 1
+
+    voice_name = (args.voice or raw_episode.get("voice") or GEMINI_VOICE_NAME).strip()
+    sfx_start_after_sec = max(
+        SFX_START_AFTER_SEC, float(raw_episode.get("sfx_delay_sec") or SFX_START_AFTER_SEC)
+    )
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -492,7 +832,7 @@ def main() -> int:
         sample_rate = DEFAULT_SAMPLE_RATE
         mapped_steps, total_frames = map_steps_to_timeline(steps, duration_sec, pauses_sec, FPS)
         _, sfx_events = synthesize_sfx_track(
-            mapped_steps, int(round(duration_sec * sample_rate)), sample_rate, SFX_START_AFTER_SEC
+            mapped_steps, int(round(duration_sec * sample_rate)), sample_rate, sfx_start_after_sec
         )
         timeline = build_timeline_payload(
             episode=episode,
@@ -505,13 +845,17 @@ def main() -> int:
             vo_file=None,
             sfx_file=None,
             mode="none",
+            sfx_start_after_sec=sfx_start_after_sec,
         )
         timeline_path.write_text(json.dumps(timeline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"[SYNC] Wrote fallback timeline: {timeline_path} ({total_frames} frames / {duration_sec:.2f}s)")
+        print(f"[SYNC] Wrote fallback timeline: {timeline_path} ({total_frames} frames / {duration_sec:.2f}s)", flush=True)
         return 0
 
     if args.dry_run:
-        print("[SYNC] Dry-run mode: generating silent preview vo.wav and synthesized sfx.wav (after 3.5s).")
+        print(
+            f"[SYNC] Dry-run mode: generating silent preview vo.wav and synthesized sfx.wav (after {sfx_start_after_sec}s).",
+            flush=True,
+        )
         sample_rate = DEFAULT_SAMPLE_RATE
         duration_sec = build_dry_run_duration(steps)
         vo_samples = np.zeros(int(round(duration_sec * sample_rate)), dtype=np.float32)
@@ -519,13 +863,16 @@ def main() -> int:
         mode = "dry-run"
     else:
         if not api_key:
-            print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr)
+            print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
             return 1
-        print(f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL} (voice={args.voice})...")
+        print(
+            f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL} (voice={voice_name})...",
+            flush=True,
+        )
         wav_bytes, sample_rate = generate_tts_wav(
             script_text=narration_script,
             api_key=api_key,
-            voice_name=args.voice,
+            voice_name=voice_name,
         )
         vo_path.write_bytes(wav_bytes)
         vo_samples, sample_rate = load_wav_samples(vo_path)
@@ -538,7 +885,7 @@ def main() -> int:
         mapped_steps=mapped_steps,
         total_samples=len(vo_samples),
         sample_rate=sample_rate,
-        sfx_start_after_sec=SFX_START_AFTER_SEC,
+        sfx_start_after_sec=sfx_start_after_sec,
     )
     write_wav_samples(sfx_path, sfx_samples, sample_rate)
 
@@ -553,6 +900,7 @@ def main() -> int:
         vo_file="vo.wav",
         sfx_file="sfx.wav",
         mode=mode,
+        sfx_start_after_sec=sfx_start_after_sec,
     )
     timeline_path.write_text(
         json.dumps(timeline, indent=2, ensure_ascii=False) + "\n",
@@ -561,9 +909,10 @@ def main() -> int:
 
     print(
         f"[SYNC] Done ({mode}): {duration_sec:.2f}s | {total_frames} frames @ {FPS}fps | "
-        f"{len(pauses_sec)} pauses | {len(sfx_events)} SFX events (all >= {SFX_START_AFTER_SEC}s)"
+        f"{len(pauses_sec)} pauses | {len(sfx_events)} SFX events (all >= {sfx_start_after_sec}s)",
+        flush=True,
     )
-    print(f"[SYNC] Outputs: {vo_path}, {sfx_path}, {timeline_path}")
+    print(f"[SYNC] Outputs: {vo_path}, {sfx_path}, {timeline_path}", flush=True)
     return 0
 
 

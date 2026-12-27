@@ -10,7 +10,7 @@ import type { CellState, PointerSpec } from '../types';
 import { Pointer } from './Pointer';
 
 export interface ArrayStripProps {
-  values: number[];
+  values: (number | string)[];
   cellStates?: Record<string, CellState>;
   pointers?: PointerSpec[];
   stepFrame: number;

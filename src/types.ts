@@ -67,7 +67,7 @@ export interface TimelineStep {
   durationInFrames: number;
   sfx?: 'none' | 'pop' | 'whoosh' | 'match';
   // Visual payloads
-  arrayValues?: number[];
+  arrayValues?: (number | string)[];
   cellStates?: Record<string, CellState>;
   pointers?: PointerSpec[];
   expressionBadge?: string;
@@ -107,7 +107,7 @@ export interface TimelineData {
     title: string;
     subtitle: string;
     target?: number;
-    array: number[];
+    array: (number | string)[];
     code: CodeConfig;
     outroRecipients: DmRecipient[];
   };
