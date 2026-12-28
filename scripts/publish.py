@@ -283,16 +283,165 @@ def write_github_output(pairs: dict[str, str]) -> None:
             fh.write(f"{key}={value}\n")
 
 
+def _resolve_github_repo(gh_bin: str) -> str:
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if repo:
+        return repo
+    proc = subprocess.run(
+        [gh_bin, "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    repo = proc.stdout.strip()
+    if not repo:
+        raise RuntimeError("Could not determine GitHub repository (set GITHUB_REPOSITORY).")
+    return repo
+
+
+def _cleanup_temp_github_release(gh_bin: str, repo: str, tag_name: str) -> None:
+    """Always delete temporary GitHub Release and its git tag without raising."""
+    try:
+        print(f"[INSTAGRAM] Cleaning up temporary GitHub release & tag '{tag_name}'...", flush=True)
+        del_proc = subprocess.run(
+            [
+                gh_bin,
+                "release",
+                "delete",
+                tag_name,
+                "--repo",
+                repo,
+                "--cleanup-tag",
+                "--yes",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if del_proc.returncode == 0:
+            print(f"[INSTAGRAM] Deleted temporary release & tag '{tag_name}'.", flush=True)
+            return
+        print(
+            f"[INSTAGRAM] Warning: gh release delete returned {del_proc.returncode}: "
+            f"{(del_proc.stderr or del_proc.stdout).strip()}",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[INSTAGRAM] Warning: failed to delete temporary release '{tag_name}': {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    # Fallback: ensure git tag ref is removed even if release deletion failed/was partial
+    try:
+        tag_proc = subprocess.run(
+            [gh_bin, "api", "-X", "DELETE", f"repos/{repo}/git/refs/tags/{tag_name}"],
+            capture_output=True,
+            text=True,
+        )
+        if tag_proc.returncode == 0:
+            print(f"[INSTAGRAM] Deleted temporary tag ref '{tag_name}'.", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[INSTAGRAM] Warning: fallback tag cleanup failed for '{tag_name}': {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _create_temp_github_release_asset(
+    gh_bin: str,
+    repo: str,
+    tag_name: str,
+    asset_path: Path,
+) -> str:
+    """Upload IG-ready MP4 as a temporary GitHub Release asset and return its public HTTPS URL."""
+    print(
+        f"[INSTAGRAM] Creating temporary GitHub release '{tag_name}' in {repo} "
+        f"with asset {asset_path.name}...",
+        flush=True,
+    )
+    create_proc = subprocess.run(
+        [
+            gh_bin,
+            "release",
+            "create",
+            tag_name,
+            str(asset_path),
+            "--repo",
+            repo,
+            "--title",
+            f"Temp IG upload {tag_name}",
+            "--notes",
+            "Temporary release asset for Instagram Reels video_url ingestion (auto-deleted).",
+            "--latest=false",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if create_proc.returncode != 0:
+        raise RuntimeError(
+            f"gh release create failed (exit {create_proc.returncode}): "
+            f"{(create_proc.stderr or create_proc.stdout).strip()}"
+        )
+
+    view_proc = subprocess.run(
+        [
+            gh_bin,
+            "release",
+            "view",
+            tag_name,
+            "--repo",
+            repo,
+            "--json",
+            "assets",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    release_data = json.loads(view_proc.stdout)
+    assets = release_data.get("assets") or []
+    download_url = ""
+    for asset in assets:
+        if asset.get("name") == asset_path.name and asset.get("url"):
+            download_url = str(asset["url"])
+            break
+    if not download_url and assets and assets[0].get("url"):
+        download_url = str(assets[0]["url"])
+    if not download_url.startswith("https://"):
+        raise RuntimeError(f"Temporary release asset missing valid HTTPS URL: {release_data}")
+
+    # Confirm the public HTTPS URL is reachable (follows GitHub's 302 redirect to CDN)
+    try:
+        head_resp = requests.head(download_url, allow_redirects=True, timeout=30)
+        print(
+            f"[INSTAGRAM] Verified public asset URL HTTP {head_resp.status_code}: {download_url}",
+            flush=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[INSTAGRAM] Warning: HEAD check on asset URL failed ({exc}); proceeding with {download_url}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    return download_url
+
+
 def upload_instagram_reel(
     video_path: Path,
     episode: dict[str, Any],
 ) -> dict[str, Any]:
-    """Direct upload Reel to graph.facebook.com/v22.0 + rupload.facebook.com.
+    """Publish Reel via Instagram Graph API v22.0 video_url using a temporary GitHub Release asset.
 
-    Normalizes MP4 to strict Instagram Reels specs first, loads the full file as raw
-    bytes (no chunked streaming), then on each retry (up to 3 attempts with 15s/30s
-    backoff) initializes a brand-new resumable Reel container, waits 5s, and uploads
-    to the exact URI returned by Meta with explicit Content-Length and file_size headers.
+    1. Transcodes MP4 to IG-ready spec (H.264 High yuv420p + AAC 44100 Hz stereo + faststart).
+    2. Uploads it to a temporary GitHub Release (`tmp-ig-<run_id>-<episode_id>`).
+    3. Creates a REELS container via POST /{IG_USER_ID}/media with `video_url`.
+    4. Polls /{creation_id}?fields=status_code,status every 10s (up to 3 min) until FINISHED.
+    5. Calls POST /{IG_USER_ID}/media_publish.
+    6. Always deletes the temporary GitHub release and tag in a `finally` block.
     """
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
@@ -300,6 +449,11 @@ def upload_instagram_reel(
     if not ig_user_id or not ig_access_token:
         raise RuntimeError("Missing Instagram credentials (IG_USER_ID / IG_ACCESS_TOKEN).")
 
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        raise RuntimeError("GitHub CLI ('gh') not found on PATH; required for temporary release upload.")
+
+    repo = _resolve_github_repo(gh_bin)
     ig_video_path = ensure_instagram_compliant_mp4(video_path)
     ig_meta = episode.get("instagram") or {}
     caption = str(
@@ -308,164 +462,103 @@ def upload_instagram_reel(
         or episode.get("title")
         or "ScriptWise DSA"
     )
-    video_bytes = ig_video_path.read_bytes()
-    file_size = len(video_bytes)
-    file_size_str = str(file_size)
 
-    def _create_and_upload_attempt() -> str:
-        # Step 1: Create a brand-new resumable upload container on graph.facebook.com/v22.0
-        create_url = f"{IG_GRAPH_BASE}/{ig_user_id}/media"
-        print(f"[INSTAGRAM] Creating new resumable Reel container at {create_url}...", flush=True)
-        create_resp = requests.post(
-            create_url,
-            data={
-                "media_type": "REELS",
-                "upload_type": "resumable",
-                "caption": caption,
-                "share_to_feed": "true",
-                "access_token": ig_access_token,
-            },
-            timeout=60,
-        )
-        print(
-            f"[INSTAGRAM] Container create HTTP {create_resp.status_code} | body: {create_resp.text}",
-            flush=True,
-        )
-        if create_resp.status_code >= 400:
-            raise RuntimeError(
-                f"Container creation failed (HTTP {create_resp.status_code}): {create_resp.text}"
-            )
-        container = create_resp.json()
-        creation_id = container.get("id")
-        upload_uri = container.get("uri")
-        if not creation_id:
-            raise RuntimeError(f"Container response missing 'id': {container}")
-        if not upload_uri:
-            upload_uri = f"https://rupload.facebook.com/ig-api-upload/v22.0/{creation_id}"
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or str(int(time.time()))
+    safe_ep_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(episode.get("id") or "episode")).strip("-") or "episode"
+    tag_name = f"tmp-ig-{run_id}-{safe_ep_id}"
+
+    try:
+        video_url = _create_temp_github_release_asset(gh_bin, repo, tag_name, ig_video_path)
+
+        # Step 1: Create REELS container using public video_url
+        def _create_container() -> dict[str, Any]:
+            create_url = f"{IG_GRAPH_BASE}/{ig_user_id}/media"
             print(
-                f"[INSTAGRAM] Warning: container response missing 'uri'; falling back to {upload_uri}",
-                file=sys.stderr,
+                f"[INSTAGRAM] Creating REELS container via video_url at {create_url}...",
                 flush=True,
             )
-
-        # Wait 5 seconds after container creation before uploading bytes
-        print(f"[INSTAGRAM] Container {creation_id} created. Waiting 5s before rupload...", flush=True)
-        time.sleep(5)
-
-        # Step 2: Upload full raw MP4 bytes (no chunked streaming) to exact Meta-returned URI
-        upload_headers = {
-            "Authorization": f"OAuth {ig_access_token}",
-            "offset": "0",
-            "file_size": file_size_str,
-            "Content-Length": file_size_str,
-            "Content-Type": "application/octet-stream",
-        }
-        print(
-            f"[INSTAGRAM] Uploading {file_size / (1024 * 1024):.2f} MB ({file_size_str} bytes) "
-            f"to {upload_uri} (offset=0, file_size={file_size_str}, Content-Length={file_size_str}, "
-            f"Content-Type=application/octet-stream, Authorization=OAuth ***)",
-            flush=True,
-        )
-        upload_resp = requests.post(
-            upload_uri,
-            headers=upload_headers,
-            data=video_bytes,
-            timeout=300,
-        )
-        print(
-            f"[INSTAGRAM] rupload HTTP {upload_resp.status_code} | body: {upload_resp.text}",
-            flush=True,
-        )
-        if upload_resp.status_code >= 400:
-            # Meta's rupload gateway sometimes returns HTTP 400 (~32s) while ingestion is still IN_PROGRESS.
-            # Check container status and poll briefly while IN_PROGRESS before discarding the container.
-            for post_poll in range(1, 7):
-                try:
-                    chk = requests.get(
-                        f"{IG_GRAPH_BASE}/{creation_id}",
-                        params={"fields": "status_code,status", "access_token": ig_access_token},
-                        timeout=30,
-                    )
-                    chk_data = chk.json() if chk.status_code == 200 else {}
-                    chk_status = str(chk_data.get("status_code") or "").upper()
-                    print(
-                        f"[INSTAGRAM] Post-error status check ({creation_id}, {post_poll}/6): "
-                        f"HTTP {chk.status_code} | {chk.text}",
-                        flush=True,
-                    )
-                    if chk_status == "FINISHED":
-                        print(
-                            f"[INSTAGRAM] Container {creation_id} reached FINISHED despite rupload HTTP "
-                            f"{upload_resp.status_code}; proceeding to publish.",
-                            flush=True,
-                        )
-                        return str(creation_id)
-                    if chk_status != "IN_PROGRESS":
-                        break
-                    if post_poll < 6:
-                        time.sleep(10)
-                except Exception as chk_exc:  # noqa: BLE001
-                    print(f"[INSTAGRAM] Post-error status check failed: {chk_exc}", file=sys.stderr, flush=True)
-                    break
-            raise RuntimeError(
-                f"rupload failed (HTTP {upload_resp.status_code}): {upload_resp.text}"
-            )
-        return str(creation_id)
-
-    creation_id = retry_with_backoff("INSTAGRAM-CREATE-AND-UPLOAD", _create_and_upload_attempt)
-
-    # Step 3: Poll processing status until FINISHED
-    max_polls = 24
-    for poll_idx in range(max_polls):
-        def _check_status() -> dict[str, Any]:
-            resp = requests.get(
-                f"{IG_GRAPH_BASE}/{creation_id}",
-                params={
-                    "fields": "status_code,status",
+            resp = requests.post(
+                create_url,
+                data={
+                    "media_type": "REELS",
+                    "video_url": video_url,
+                    "caption": caption,
+                    "share_to_feed": "true",
                     "access_token": ig_access_token,
                 },
-                timeout=30,
+                timeout=60,
+            )
+            print(
+                f"[INSTAGRAM] Container create HTTP {resp.status_code} | body: {resp.text}",
+                flush=True,
             )
             if resp.status_code >= 400:
-                raise RuntimeError(f"Status poll failed (HTTP {resp.status_code}): {resp.text}")
+                raise RuntimeError(f"Container creation failed (HTTP {resp.status_code}): {resp.text}")
+            data = resp.json()
+            if not data.get("id"):
+                raise RuntimeError(f"Container response missing 'id': {data}")
+            return data
+
+        container = retry_with_backoff("INSTAGRAM-CREATE-VIDEO-URL", _create_container)
+        creation_id = str(container["id"])
+
+        # Step 2: Poll processing status every 10s up to 3 minutes (18 polls)
+        max_polls = 18
+        for poll_idx in range(1, max_polls + 1):
+            def _check_status() -> dict[str, Any]:
+                resp = requests.get(
+                    f"{IG_GRAPH_BASE}/{creation_id}",
+                    params={
+                        "fields": "status_code,status",
+                        "access_token": ig_access_token,
+                    },
+                    timeout=30,
+                )
+                print(
+                    f"[INSTAGRAM] Status poll ({poll_idx}/{max_polls}) HTTP {resp.status_code} | body: {resp.text}",
+                    flush=True,
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Status poll failed (HTTP {resp.status_code}): {resp.text}")
+                return resp.json()
+
+            status_data = retry_with_backoff("INSTAGRAM-STATUS", _check_status)
+            status_code = str(status_data.get("status_code") or "").upper()
+            if status_code == "FINISHED":
+                break
+            if status_code in ("ERROR", "EXPIRED"):
+                raise RuntimeError(f"Instagram processing failed: {status_data}")
+            if poll_idx < max_polls:
+                time.sleep(10)
+        else:
+            raise RuntimeError(
+                f"Instagram media container {creation_id} timed out after 3 minutes waiting for FINISHED."
+            )
+
+        # Step 3: Publish the Reel
+        def _publish_media() -> dict[str, Any]:
+            resp = requests.post(
+                f"{IG_GRAPH_BASE}/{ig_user_id}/media_publish",
+                data={
+                    "creation_id": creation_id,
+                    "access_token": ig_access_token,
+                },
+                timeout=60,
+            )
+            print(
+                f"[INSTAGRAM] media_publish HTTP {resp.status_code} | body: {resp.text}",
+                flush=True,
+            )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"media_publish failed (HTTP {resp.status_code}): {resp.text}")
             return resp.json()
 
-        status_data = retry_with_backoff("INSTAGRAM-STATUS", _check_status)
-        status_code = str(status_data.get("status_code") or "").upper()
-        print(
-            f"[INSTAGRAM] Processing status ({poll_idx + 1}/{max_polls}): {status_code} | {status_data}",
-            flush=True,
-        )
-        if status_code == "FINISHED":
-            break
-        if status_code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram processing failed: {status_data}")
-        time.sleep(10)
-    else:
-        raise RuntimeError(f"Instagram media container {creation_id} timed out waiting for FINISHED.")
-
-    # Step 4: Publish the Reel
-    def _publish_media() -> dict[str, Any]:
-        resp = requests.post(
-            f"{IG_GRAPH_BASE}/{ig_user_id}/media_publish",
-            data={
-                "creation_id": creation_id,
-                "access_token": ig_access_token,
-            },
-            timeout=60,
-        )
-        print(
-            f"[INSTAGRAM] media_publish HTTP {resp.status_code} | body: {resp.text}",
-            flush=True,
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"media_publish failed (HTTP {resp.status_code}): {resp.text}")
-        return resp.json()
-
-    print(f"[INSTAGRAM] Publishing Reel container {creation_id}...", flush=True)
-    published = retry_with_backoff("INSTAGRAM-PUBLISH", _publish_media)
-    print(f"[INSTAGRAM] Published successfully: media_id={published.get('id')}", flush=True)
-    return published
+        print(f"[INSTAGRAM] Publishing Reel container {creation_id}...", flush=True)
+        published = retry_with_backoff("INSTAGRAM-PUBLISH", _publish_media)
+        print(f"[INSTAGRAM] Published successfully: media_id={published.get('id')}", flush=True)
+        return published
+    finally:
+        _cleanup_temp_github_release(gh_bin, repo, tag_name)
 
 
 def main() -> int:
