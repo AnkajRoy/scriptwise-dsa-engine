@@ -17,6 +17,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -164,15 +166,124 @@ def upload_youtube_short(
     return response
 
 
+def ensure_instagram_compliant_mp4(video_path: Path) -> Path:
+    """Re-encode video to strict Instagram Reels specs (yuv420p TV bt709, GOP=60, AAC-LC 128k 48kHz, +faststart).
+
+    Remotion renders JPEG frames by default, producing yuvj420p/bt470bg, ~317 kbps AAC,
+    and ~8.3s keyframes — which triggers HTTP 400 ProcessingFailedError on rupload.facebook.com.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print(
+            "[INSTAGRAM] Warning: ffmpeg not found on PATH; uploading original MP4 as-is.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return video_path
+
+    out_path = video_path.with_name(f"{video_path.stem}_ig.mp4")
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "4.0",
+        "-pix_fmt",
+        "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-vf",
+        "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+        "-r",
+        "30",
+        "-g",
+        "60",
+        "-keyint_min",
+        "60",
+        "-sc_threshold",
+        "0",
+        "-crf",
+        "23",
+        "-maxrate",
+        "4M",
+        "-bufsize",
+        "6M",
+        "-c:a",
+        "aac",
+        "-profile:a",
+        "aac_low",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    print(
+        f"[INSTAGRAM] Normalizing {video_path.name} -> {out_path.name} "
+        "(H.264 yuv420p bt709 TV, GOP=60, AAC-LC 128k 48kHz, +faststart)...",
+        flush=True,
+    )
+    subprocess.run(cmd, check=True)
+    orig_mb = video_path.stat().st_size / (1024 * 1024)
+    new_mb = out_path.stat().st_size / (1024 * 1024)
+    print(
+        f"[INSTAGRAM] Spec-compliant MP4 ready: {new_mb:.2f} MB (was {orig_mb:.2f} MB).",
+        flush=True,
+    )
+    return out_path
+
+
+def persist_publish_state(
+    episode_path: Path,
+    episode: dict[str, Any],
+    drive_file_id: str | None = None,
+) -> None:
+    """Save updated episode JSON locally and back to Google Drive in-place (prevents duplicates)."""
+    episode_path.write_text(
+        json.dumps(episode, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    if drive_file_id and os.environ.get("GOOGLE_DRIVE_CREDENTIALS", "").strip():
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from gdrive_queue import update_drive_file_json
+
+            update_drive_file_json(drive_file_id, episode_path)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[PUBLISH] Warning: failed to persist publish state to Google Drive ({drive_file_id}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
 def upload_instagram_reel(
     video_path: Path,
     episode: dict[str, Any],
 ) -> dict[str, Any]:
     """Direct upload Reel to graph.facebook.com/v22.0 + rupload.facebook.com.
 
-    On each retry (up to 3 attempts with 15s/30s backoff), initializes a brand-new
-    resumable Reel container instead of reusing a failed container_id, waits 3s,
-    and uploads raw MP4 bytes to the exact URI returned by Meta.
+    Normalizes MP4 to strict Instagram Reels specs first, then on each retry (up to
+    3 attempts with 15s/30s backoff) initializes a brand-new resumable Reel container
+    instead of reusing a failed container_id, waits 3s, and uploads raw MP4 bytes to
+    the exact URI returned by Meta.
     """
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
@@ -180,6 +291,7 @@ def upload_instagram_reel(
     if not ig_user_id or not ig_access_token:
         raise RuntimeError("Missing Instagram credentials (IG_USER_ID / IG_ACCESS_TOKEN).")
 
+    ig_video_path = ensure_instagram_compliant_mp4(video_path)
     ig_meta = episode.get("instagram") or {}
     caption = str(
         ig_meta.get("caption")
@@ -187,7 +299,7 @@ def upload_instagram_reel(
         or episode.get("title")
         or "ScriptWise DSA"
     )
-    video_bytes = video_path.read_bytes()
+    video_bytes = ig_video_path.read_bytes()
     file_size = len(video_bytes)
 
     def _create_and_upload_attempt() -> str:
@@ -254,6 +366,26 @@ def upload_instagram_reel(
             flush=True,
         )
         if upload_resp.status_code >= 400:
+            # Occasionally Meta reports HTTP 400 even after finishing ingestion; check container status once.
+            try:
+                chk = requests.get(
+                    f"{IG_GRAPH_BASE}/{creation_id}",
+                    params={"fields": "status_code,status", "access_token": ig_access_token},
+                    timeout=30,
+                )
+                chk_data = chk.json() if chk.status_code == 200 else {}
+                print(
+                    f"[INSTAGRAM] Post-error status check ({creation_id}): HTTP {chk.status_code} | {chk.text}",
+                    flush=True,
+                )
+                if str(chk_data.get("status_code") or "").upper() == "FINISHED":
+                    print(
+                        f"[INSTAGRAM] Container {creation_id} actually reached FINISHED despite rupload error; proceeding to publish.",
+                        flush=True,
+                    )
+                    return str(creation_id)
+            except Exception as chk_exc:  # noqa: BLE001
+                print(f"[INSTAGRAM] Post-error status check failed: {chk_exc}", file=sys.stderr, flush=True)
             raise RuntimeError(
                 f"rupload failed (HTTP {upload_resp.status_code}): {upload_resp.text}"
             )
@@ -319,6 +451,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Publish ScriptWise Short to YouTube Shorts & Instagram Reels.")
     parser.add_argument("--episode", required=True, help="Path to episode JSON file")
     parser.add_argument("--video", required=True, help="Path to rendered MP4 file")
+    parser.add_argument("--drive-file-id", default="", help="Optional Google Drive file ID to persist publish state")
     parser.add_argument("--skip-youtube", action="store_true", help="Skip YouTube upload")
     parser.add_argument("--skip-instagram", action="store_true", help="Skip Instagram upload")
     parser.add_argument("--force-ig", action="store_true", help="Upload to Instagram even in review mode")
@@ -338,10 +471,15 @@ def main() -> int:
     publish_mode = os.environ.get("PUBLISH_MODE", "review").strip().lower()
     yt_privacy = resolve_youtube_privacy(publish_mode)
     ig_in_review = args.force_ig or os.environ.get("IG_PUBLISH_IN_REVIEW", "").strip().lower() == "true"
+    drive_file_id = args.drive_file_id.strip() or None
 
     yt_meta = episode.get("youtube") or {}
     yt_already_published = bool(yt_meta.get("published")) or episode.get("id") == "day01_two_pointers"
     yt_video_id = yt_meta.get("videoId") or ("Md-d-wzvvAo" if episode.get("id") == "day01_two_pointers" else None)
+
+    ig_meta = episode.get("instagram") or {}
+    ig_already_published = bool(ig_meta.get("published"))
+    ig_media_id = ig_meta.get("mediaId")
 
     print(
         f"[PUBLISH] Episode={episode.get('id')} | PUBLISH_MODE={publish_mode} | "
@@ -354,6 +492,12 @@ def main() -> int:
             print(
                 f"[YOUTUBE] Would skip re-upload for already-published episode "
                 f"'{episode.get('id')}' (videoId={yt_video_id}).",
+                flush=True,
+            )
+        if ig_already_published:
+            print(
+                f"[INSTAGRAM] Would skip re-upload for already-published episode "
+                f"'{episode.get('id')}' (mediaId={ig_media_id}).",
                 flush=True,
             )
         print("[PUBLISH] Dry-run complete. No network calls made.", flush=True)
@@ -377,7 +521,13 @@ def main() -> int:
         print("[YOUTUBE] Credentials not configured; skipping YouTube upload.", flush=True)
     else:
         try:
-            upload_youtube_short(video_path, episode, publish_mode)
+            yt_resp = upload_youtube_short(video_path, episode, publish_mode)
+            yt_state = dict(episode.get("youtube") or {})
+            yt_state["published"] = True
+            yt_state["videoId"] = yt_resp.get("id")
+            episode["youtube"] = yt_state
+            # Persist immediately so a subsequent IG failure NEVER causes a YT duplicate on retry.
+            persist_publish_state(episode_path, episode, drive_file_id)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"YouTube: {exc}")
             print(f"[YOUTUBE] ERROR: {exc}", file=sys.stderr, flush=True)
@@ -385,6 +535,12 @@ def main() -> int:
     # Instagram Reels
     if args.skip_instagram:
         print("[INSTAGRAM] Skipped via flag.", flush=True)
+    elif ig_already_published:
+        print(
+            f"[INSTAGRAM] Episode '{episode.get('id')}' is already published "
+            f"(mediaId={ig_media_id}); skipping re-upload.",
+            flush=True,
+        )
     elif publish_mode != "auto" and not ig_in_review:
         print(
             "[INSTAGRAM] Skipping public Reel upload while PUBLISH_MODE='review'. "
@@ -395,7 +551,12 @@ def main() -> int:
         print("[INSTAGRAM] Credentials not configured; skipping Instagram upload.", flush=True)
     else:
         try:
-            upload_instagram_reel(video_path, episode)
+            ig_resp = upload_instagram_reel(video_path, episode)
+            ig_state = dict(episode.get("instagram") or {})
+            ig_state["published"] = True
+            ig_state["mediaId"] = ig_resp.get("id")
+            episode["instagram"] = ig_state
+            persist_publish_state(episode_path, episode, drive_file_id)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"Instagram: {exc}")
             print(f"[INSTAGRAM] ERROR: {exc}", file=sys.stderr, flush=True)

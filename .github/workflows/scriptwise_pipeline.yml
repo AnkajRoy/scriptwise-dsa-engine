@@ -152,15 +152,23 @@ jobs:
         env:
           PUBLISH_MODE: ${{ env.PUBLISH_MODE }}
           SKIP_YOUTUBE: ${{ github.event.inputs.skip_youtube || 'false' }}
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          DRIVE_FILE_ID: ${{ steps.episode.outputs.drive_file_id }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
         run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
           EXTRA_ARGS=""
           if [ "$SKIP_YOUTUBE" = "true" ]; then
-            EXTRA_ARGS="--skip-youtube"
+            EXTRA_ARGS="$EXTRA_ARGS --skip-youtube"
+          fi
+          if [ -n "${DRIVE_FILE_ID:-}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --drive-file-id $DRIVE_FILE_ID"
           fi
           python3 scripts/publish.py \
             --episode "${{ steps.episode.outputs.episode_path }}" \

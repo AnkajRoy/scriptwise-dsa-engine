@@ -117,6 +117,33 @@ def cmd_fetch(queue_folder_id: str, dest_dir: Path) -> int:
     return 0
 
 
+def update_drive_file_json(file_id: str, local_path: Path) -> None:
+    """Overwrite an existing Google Drive JSON file in-place (preserving file ID)."""
+    from googleapiclient.http import MediaFileUpload
+
+    service = build_drive_service()
+    media = MediaFileUpload(str(local_path), mimetype="application/json", resumable=False)
+    updated = (
+        service.files()
+        .update(
+            fileId=file_id,
+            media_body=media,
+            fields="id, name",
+            supportsAllDrives=True,
+        )
+        .execute()
+    )
+    print(
+        f"[GDRIVE] Updated '{updated.get('name')}' ({file_id}) in-place with publish state.",
+        flush=True,
+    )
+
+
+def cmd_update(file_id: str, local_path: Path) -> int:
+    update_drive_file_json(file_id, local_path)
+    return 0
+
+
 def cmd_complete(file_id: str, queue_folder_id: str, done_folder_id: str) -> int:
     service = build_drive_service()
     file_meta = (
@@ -155,6 +182,10 @@ def main() -> int:
     )
     fetch_p.add_argument("--dest-dir", default="queue")
 
+    update_p = sub.add_parser("update", help="Update an existing Drive JSON file in-place")
+    update_p.add_argument("--file-id", required=True)
+    update_p.add_argument("--local-path", required=True)
+
     done_p = sub.add_parser("complete", help="Move completed JSON file to ScriptWise_Done")
     done_p.add_argument("--file-id", required=True)
     done_p.add_argument(
@@ -170,6 +201,8 @@ def main() -> int:
     try:
         if args.command == "fetch":
             return cmd_fetch(args.queue_folder_id, Path(args.dest_dir))
+        if args.command == "update":
+            return cmd_update(args.file_id, Path(args.local_path))
         if args.command == "complete":
             return cmd_complete(args.file_id, args.queue_folder_id, args.done_folder_id)
     except Exception as exc:  # noqa: BLE001
