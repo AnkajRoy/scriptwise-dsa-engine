@@ -71,6 +71,24 @@ export const CELL_STYLE_MAP: Record<
     text: '#A7F3D0',
     glow: '0 0 34px rgba(52, 211, 153, 0.42)',
   },
+  blue: {
+    bg: 'rgba(56, 189, 248, 0.18)',
+    border: 'rgba(56, 189, 248, 0.90)',
+    text: '#BAE6FD',
+    glow: '0 0 30px rgba(56, 189, 248, 0.36)',
+  },
+  purple: {
+    bg: 'rgba(129, 140, 248, 0.18)',
+    border: 'rgba(129, 140, 248, 0.90)',
+    text: '#C7D2FE',
+    glow: '0 0 30px rgba(129, 140, 248, 0.36)',
+  },
+  orange: {
+    bg: 'rgba(251, 146, 60, 0.18)',
+    border: 'rgba(251, 146, 60, 0.90)',
+    text: '#FED7AA',
+    glow: '0 0 30px rgba(251, 146, 60, 0.36)',
+  },
   dim: {
     bg: '#0E1420',
     border: 'rgba(100, 116, 139, 0.2)',

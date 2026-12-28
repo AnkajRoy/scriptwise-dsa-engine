@@ -36,7 +36,7 @@ export const CaptionBar: React.FC<CaptionBarProps> = ({
         borderRadius: 24,
         backgroundColor: 'rgba(13, 17, 23, 0.9)',
         border: `1.5px solid ${COLORS.borderStrong}`,
-        borderLeft: `6px solid ${ACCENT_BY_TONE[tone]}`,
+        borderLeft: `6px solid ${ACCENT_BY_TONE[tone] ?? ACCENT_BY_TONE.neutral}`,
         boxShadow: '0 16px 40px rgba(0, 0, 0, 0.45)',
         transform: `translateY(${(1 - pop) * 14}px)`,
         opacity: Math.min(1, pop + 0.25),

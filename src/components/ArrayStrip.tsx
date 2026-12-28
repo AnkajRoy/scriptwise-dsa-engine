@@ -53,7 +53,7 @@ export const ArrayStrip: React.FC<ArrayStripProps> = ({
     return count;
   };
 
-  const badgeStyle = TONE_COLORS[expressionTone];
+  const badgeStyle = TONE_COLORS[expressionTone] ?? TONE_COLORS.neutral;
   const badgePop = spring({
     frame: stepFrame,
     fps,
@@ -137,14 +137,14 @@ export const ArrayStrip: React.FC<ArrayStripProps> = ({
       >
         {values.map((val, idx) => {
           const state: CellState = cellStates[String(idx)] ?? 'default';
-          const palette = CELL_STYLE_MAP[state];
+          const palette = CELL_STYLE_MAP[state] ?? CELL_STYLE_MAP.default;
           const mountScale = spring({
             frame: Math.max(0, frame - idx * 2),
             fps,
             config: { damping: 14, stiffness: 180 },
           });
           const stateBounce =
-            state === 'yellow' || state === 'green' || state === 'red'
+            state !== 'default' && state !== 'dim'
               ? spring({
                   frame: stepFrame,
                   fps,
@@ -154,7 +154,7 @@ export const ArrayStrip: React.FC<ArrayStripProps> = ({
           const activeScale =
             state === 'green'
               ? 1 + 0.08 * Math.sin(Math.min(1, stateBounce) * Math.PI * 0.5)
-              : state === 'yellow'
+              : state === 'yellow' || state === 'blue' || state === 'purple' || state === 'orange'
                 ? 1 + 0.05 * Math.min(1, stateBounce)
                 : state === 'red'
                   ? 1 - 0.04 * Math.min(1, stateBounce)

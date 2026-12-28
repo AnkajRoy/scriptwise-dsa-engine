@@ -1,4 +1,4 @@
-export type CellState = 'default' | 'yellow' | 'red' | 'green' | 'dim';
+export type CellState = 'default' | 'yellow' | 'red' | 'green' | 'blue' | 'purple' | 'orange' | 'dim';
 
 export type PointerName = 'L' | 'R' | 'slow' | 'fast' | (string & {});
 
