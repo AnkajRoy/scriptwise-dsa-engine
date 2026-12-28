@@ -11,9 +11,9 @@ Automated **Remotion + GitHub Actions** vertical video factory (`1080×1920 @ 30
   - `CodeSync`: dark terminal Python code block highlighting active lines per step
   - `ScriptWiseOutro`: `"@stackbyankaj • ScriptWise"` card + DM Share Sheet with initial circles (`Krishna`, `Hritik Suman` selected, `Shreyashri`, `Star lit`, `Deeptirtha`, `Ajay Bhatia`)
 - **Audio & Auto-Sync (`scripts/generate_audio_and_sync.py`)** — 50/50 Hinglish TTS via Gemini 2.5 Flash TTS (voice `Charon`) with `429` retry backoff, WAV duration & pause detection via `wave`/`numpy`, and subtle UI SFX strictly **after 3.5 seconds**. Outputs `public/vo.wav`, `public/sfx.wav`, and `public/timeline.json`.
-- **Publishing (`scripts/publish.py`)** — YouTube Shorts upload (`resumable=False`, `privacyStatus` driven by `PUBLISH_MODE`) and Instagram Reels direct upload (`graph.facebook.com/v22.0` + `rupload.facebook.com`, 3x retry with `15s/30s` backoff).
+- **Publishing (`scripts/publish.py`)** — YouTube Shorts upload (`resumable=False`, `privacyStatus` driven by `PUBLISH_MODE`) and Instagram Reels upload via `video_url` (temporary GitHub Release asset, `graph.facebook.com/v22.0`, auto-deleted in `finally`). Saves publish state back to Google Drive to prevent duplicates.
 - **Google Drive Queue (`scripts/gdrive_queue.py`)** — polls `ScriptWise_Queue` (`1kArqw8wLCbyF4wR3iYVD8qZiHdvw3lrm`) and moves finished JSONs to `ScriptWise_Done` (`1E4sHOMi3YuEFqJnLxJYQNYajAG9g359E`).
-- **Workflow (`.github/workflows/scriptwise_pipeline.yml`)** — runs on `workflow_dispatch`, push to `queue/*.json`, and every 30 minutes via cron. Always saves the rendered MP4 as a GitHub Artifact backup.
+- **Workflow (`.github/workflows/scriptwise_pipeline.yml`)** — runs on `workflow_dispatch`, push to `queue/*.json`, and 3× daily via cron (**11:00 AM, 2:00 PM, and 9:00 PM IST** / `05:30`, `08:30`, `15:30 UTC`). Always saves the rendered MP4 as a GitHub Artifact backup.
 
 ## GitHub Secrets Checklist
 
