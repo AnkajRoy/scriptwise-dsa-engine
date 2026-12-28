@@ -176,7 +176,7 @@ jobs:
             $EXTRA_ARGS
 
       - name: Move completed episode to ScriptWise_Done on Google Drive
-        if: success() && steps.episode.outputs.drive_file_id != ''
+        if: always() && steps.episode.outputs.drive_file_id != '' && (steps.publish.outputs.youtube_done == 'true' || steps.publish.outcome == 'success')
         env:
           GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
         run: |

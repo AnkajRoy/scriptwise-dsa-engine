@@ -228,7 +228,7 @@ def ensure_instagram_compliant_mp4(video_path: Path) -> Path:
         "-b:a",
         "128k",
         "-ar",
-        "48000",
+        "44100",
         "-ac",
         "2",
         "-movflags",
@@ -237,7 +237,7 @@ def ensure_instagram_compliant_mp4(video_path: Path) -> Path:
     ]
     print(
         f"[INSTAGRAM] Normalizing {video_path.name} -> {out_path.name} "
-        "(H.264 yuv420p bt709 TV, GOP=60, AAC-LC 128k 48kHz, +faststart)...",
+        "(H.264 high yuv420p bt709 TV, GOP=60, AAC-LC 128k 44100Hz stereo, +faststart)...",
         flush=True,
     )
     subprocess.run(cmd, check=True)
@@ -274,16 +274,25 @@ def persist_publish_state(
             )
 
 
+def write_github_output(pairs: dict[str, str]) -> None:
+    gh_out = os.environ.get("GITHUB_OUTPUT")
+    if not gh_out:
+        return
+    with open(gh_out, "a", encoding="utf-8") as fh:
+        for key, value in pairs.items():
+            fh.write(f"{key}={value}\n")
+
+
 def upload_instagram_reel(
     video_path: Path,
     episode: dict[str, Any],
 ) -> dict[str, Any]:
     """Direct upload Reel to graph.facebook.com/v22.0 + rupload.facebook.com.
 
-    Normalizes MP4 to strict Instagram Reels specs first, then on each retry (up to
-    3 attempts with 15s/30s backoff) initializes a brand-new resumable Reel container
-    instead of reusing a failed container_id, waits 3s, and uploads raw MP4 bytes to
-    the exact URI returned by Meta.
+    Normalizes MP4 to strict Instagram Reels specs first, loads the full file as raw
+    bytes (no chunked streaming), then on each retry (up to 3 attempts with 15s/30s
+    backoff) initializes a brand-new resumable Reel container, waits 5s, and uploads
+    to the exact URI returned by Meta with explicit Content-Length and file_size headers.
     """
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
@@ -301,6 +310,7 @@ def upload_instagram_reel(
     )
     video_bytes = ig_video_path.read_bytes()
     file_size = len(video_bytes)
+    file_size_str = str(file_size)
 
     def _create_and_upload_attempt() -> str:
         # Step 1: Create a brand-new resumable upload container on graph.facebook.com/v22.0
@@ -338,21 +348,22 @@ def upload_instagram_reel(
                 flush=True,
             )
 
-        # Wait 3 seconds after container creation before uploading bytes
-        print(f"[INSTAGRAM] Container {creation_id} created. Waiting 3s before rupload...", flush=True)
-        time.sleep(3)
+        # Wait 5 seconds after container creation before uploading bytes
+        print(f"[INSTAGRAM] Container {creation_id} created. Waiting 5s before rupload...", flush=True)
+        time.sleep(5)
 
-        # Step 2: Upload raw MP4 bytes to the exact Meta-returned rupload URI
+        # Step 2: Upload full raw MP4 bytes (no chunked streaming) to exact Meta-returned URI
         upload_headers = {
             "Authorization": f"OAuth {ig_access_token}",
             "offset": "0",
-            "file_size": str(file_size),
+            "file_size": file_size_str,
+            "Content-Length": file_size_str,
             "Content-Type": "application/octet-stream",
         }
         print(
-            f"[INSTAGRAM] Uploading {file_size / (1024 * 1024):.2f} MB ({file_size} bytes) "
-            f"to {upload_uri} (offset=0, file_size={file_size}, Content-Type=application/octet-stream, "
-            f"Authorization=OAuth ***)",
+            f"[INSTAGRAM] Uploading {file_size / (1024 * 1024):.2f} MB ({file_size_str} bytes) "
+            f"to {upload_uri} (offset=0, file_size={file_size_str}, Content-Length={file_size_str}, "
+            f"Content-Type=application/octet-stream, Authorization=OAuth ***)",
             flush=True,
         )
         upload_resp = requests.post(
@@ -366,26 +377,36 @@ def upload_instagram_reel(
             flush=True,
         )
         if upload_resp.status_code >= 400:
-            # Occasionally Meta reports HTTP 400 even after finishing ingestion; check container status once.
-            try:
-                chk = requests.get(
-                    f"{IG_GRAPH_BASE}/{creation_id}",
-                    params={"fields": "status_code,status", "access_token": ig_access_token},
-                    timeout=30,
-                )
-                chk_data = chk.json() if chk.status_code == 200 else {}
-                print(
-                    f"[INSTAGRAM] Post-error status check ({creation_id}): HTTP {chk.status_code} | {chk.text}",
-                    flush=True,
-                )
-                if str(chk_data.get("status_code") or "").upper() == "FINISHED":
+            # Meta's rupload gateway sometimes returns HTTP 400 (~32s) while ingestion is still IN_PROGRESS.
+            # Check container status and poll briefly while IN_PROGRESS before discarding the container.
+            for post_poll in range(1, 7):
+                try:
+                    chk = requests.get(
+                        f"{IG_GRAPH_BASE}/{creation_id}",
+                        params={"fields": "status_code,status", "access_token": ig_access_token},
+                        timeout=30,
+                    )
+                    chk_data = chk.json() if chk.status_code == 200 else {}
+                    chk_status = str(chk_data.get("status_code") or "").upper()
                     print(
-                        f"[INSTAGRAM] Container {creation_id} actually reached FINISHED despite rupload error; proceeding to publish.",
+                        f"[INSTAGRAM] Post-error status check ({creation_id}, {post_poll}/6): "
+                        f"HTTP {chk.status_code} | {chk.text}",
                         flush=True,
                     )
-                    return str(creation_id)
-            except Exception as chk_exc:  # noqa: BLE001
-                print(f"[INSTAGRAM] Post-error status check failed: {chk_exc}", file=sys.stderr, flush=True)
+                    if chk_status == "FINISHED":
+                        print(
+                            f"[INSTAGRAM] Container {creation_id} reached FINISHED despite rupload HTTP "
+                            f"{upload_resp.status_code}; proceeding to publish.",
+                            flush=True,
+                        )
+                        return str(creation_id)
+                    if chk_status != "IN_PROGRESS":
+                        break
+                    if post_poll < 6:
+                        time.sleep(10)
+                except Exception as chk_exc:  # noqa: BLE001
+                    print(f"[INSTAGRAM] Post-error status check failed: {chk_exc}", file=sys.stderr, flush=True)
+                    break
             raise RuntimeError(
                 f"rupload failed (HTTP {upload_resp.status_code}): {upload_resp.text}"
             )
@@ -504,11 +525,14 @@ def main() -> int:
         return 0
 
     errors: list[str] = []
+    youtube_done = False
+    instagram_done = False
 
     # YouTube Shorts
     if args.skip_youtube:
         print("[YOUTUBE] Skipped via flag.", flush=True)
     elif yt_already_published:
+        youtube_done = True
         print(
             f"[YOUTUBE] Episode '{episode.get('id')}' is already published "
             f"(videoId={yt_video_id}); skipping re-upload.",
@@ -522,6 +546,7 @@ def main() -> int:
     else:
         try:
             yt_resp = upload_youtube_short(video_path, episode, publish_mode)
+            youtube_done = True
             yt_state = dict(episode.get("youtube") or {})
             yt_state["published"] = True
             yt_state["videoId"] = yt_resp.get("id")
@@ -536,6 +561,7 @@ def main() -> int:
     if args.skip_instagram:
         print("[INSTAGRAM] Skipped via flag.", flush=True)
     elif ig_already_published:
+        instagram_done = True
         print(
             f"[INSTAGRAM] Episode '{episode.get('id')}' is already published "
             f"(mediaId={ig_media_id}); skipping re-upload.",
@@ -552,6 +578,7 @@ def main() -> int:
     else:
         try:
             ig_resp = upload_instagram_reel(video_path, episode)
+            instagram_done = True
             ig_state = dict(episode.get("instagram") or {})
             ig_state["published"] = True
             ig_state["mediaId"] = ig_resp.get("id")
@@ -560,6 +587,13 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001
             errors.append(f"Instagram: {exc}")
             print(f"[INSTAGRAM] ERROR: {exc}", file=sys.stderr, flush=True)
+
+    write_github_output(
+        {
+            "youtube_done": "true" if youtube_done else "false",
+            "instagram_done": "true" if instagram_done else "false",
+        }
+    )
 
     if errors:
         print(f"[PUBLISH] Finished with errors: {'; '.join(errors)}", file=sys.stderr, flush=True)
