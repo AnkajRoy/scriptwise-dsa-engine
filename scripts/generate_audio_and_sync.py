@@ -13,6 +13,8 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import wave
@@ -28,8 +30,52 @@ VIDEO_HEIGHT = 1920
 DEFAULT_SAMPLE_RATE = 24000
 SFX_START_AFTER_SEC = 3.5
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
-GEMINI_VOICE_NAME = "Charon"
+DEFAULT_VOICE_NAME = "Puck"
+GEMINI_VOICE_NAME = os.environ.get("TTS_VOICE", DEFAULT_VOICE_NAME).strip() or DEFAULT_VOICE_NAME
+DEFAULT_TTS_ATEMPO = 1.06
+TTS_STYLE_PREFIX = (
+    "Speak in a warm, natural, friendly Indian tech creator voice having a casual "
+    "conversation in Hinglish. Use natural breathing pauses, lively pitch variation, "
+    "and a relaxed smile — never robotic or newsreader-like:"
+)
 DEFAULT_RETRY_DELAYS = (5, 15, 30, 60)
+
+
+def apply_atempo(wav_path: Path, tempo: float) -> None:
+    """Apply gentle ffmpeg atempo speedup (e.g. 1.06) to WAV in-place without pitch shift."""
+    if abs(tempo - 1.0) < 1e-3:
+        return
+    if not (0.5 <= tempo <= 2.0):
+        raise ValueError(f"TTS_ATEMPO must be between 0.5 and 2.0, got {tempo}")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print(
+            f"[TTS] Warning: ffmpeg not found on PATH; skipping atempo={tempo}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    tmp_path = wav_path.with_name(f"{wav_path.stem}_tempo.wav")
+    print(f"[TTS] Applying ffmpeg atempo={tempo:.2f} for natural pacing...", flush=True)
+    subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(wav_path),
+            "-filter:a",
+            f"atempo={tempo:.4f}",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(tmp_path),
+        ],
+        check=True,
+    )
+    tmp_path.replace(wav_path)
 
 
 def parse_sample_rate(mime_type: str, default: int = DEFAULT_SAMPLE_RATE) -> int:
@@ -64,12 +110,7 @@ def generate_tts_wav(
             {
                 "parts": [
                     {
-                        "text": (
-                            "Read the following Hinglish (50% Hindi, 50% English) "
-                            "tech reel script with crisp, energetic, friendly pacing "
-                            "and brief natural pauses between sentences.\n\n"
-                            f"{script_text}"
-                        )
+                        "text": f"{TTS_STYLE_PREFIX}\n\n{script_text}"
                     }
                 ]
             }
@@ -795,7 +836,17 @@ def main() -> int:
         action="store_true",
         help="Emit only timeline.json with voFile/sfxFile set to null (useful for committed fallback)",
     )
-    parser.add_argument("--voice", default=None, help="Gemini TTS voice name (defaults to episode.voice or Charon)")
+    parser.add_argument(
+        "--voice",
+        default=None,
+        help="Gemini TTS voice name (defaults to TTS_VOICE env var, episode.voice, or Puck)",
+    )
+    parser.add_argument(
+        "--atempo",
+        type=float,
+        default=None,
+        help="Optional ffmpeg atempo speedup (defaults to TTS_ATEMPO env var or 1.06)",
+    )
     args = parser.parse_args()
 
     episode_path = Path(args.episode)
@@ -810,7 +861,12 @@ def main() -> int:
         print("ERROR: Episode JSON has no steps.", file=sys.stderr)
         return 1
 
-    voice_name = (args.voice or raw_episode.get("voice") or GEMINI_VOICE_NAME).strip()
+    env_voice = os.environ.get("TTS_VOICE", "").strip()
+    voice_name = (args.voice or env_voice or raw_episode.get("voice") or DEFAULT_VOICE_NAME).strip()
+    env_atempo = os.environ.get("TTS_ATEMPO", "").strip()
+    tts_atempo = float(
+        args.atempo if args.atempo is not None else (env_atempo if env_atempo else DEFAULT_TTS_ATEMPO)
+    )
     sfx_start_after_sec = max(
         SFX_START_AFTER_SEC, float(raw_episode.get("sfx_delay_sec") or SFX_START_AFTER_SEC)
     )
@@ -853,7 +909,8 @@ def main() -> int:
 
     if args.dry_run:
         print(
-            f"[SYNC] Dry-run mode: generating silent preview vo.wav and synthesized sfx.wav (after {sfx_start_after_sec}s).",
+            f"[SYNC] Dry-run mode (voice={voice_name}, atempo={tts_atempo:.2f}): "
+            f"generating silent preview vo.wav and synthesized sfx.wav (after {sfx_start_after_sec}s).",
             flush=True,
         )
         sample_rate = DEFAULT_SAMPLE_RATE
@@ -866,7 +923,8 @@ def main() -> int:
             print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
             return 1
         print(
-            f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL} (voice={voice_name})...",
+            f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL} "
+            f"(voice={voice_name}, atempo={tts_atempo:.2f})...",
             flush=True,
         )
         wav_bytes, sample_rate = generate_tts_wav(
@@ -875,6 +933,7 @@ def main() -> int:
             voice_name=voice_name,
         )
         vo_path.write_bytes(wav_bytes)
+        apply_atempo(vo_path, tts_atempo)
         vo_samples, sample_rate = load_wav_samples(vo_path)
         duration_sec = len(vo_samples) / float(sample_rate)
         mode = "gemini-tts"
