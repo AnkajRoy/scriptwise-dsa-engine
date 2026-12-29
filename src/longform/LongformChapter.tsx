@@ -12,6 +12,7 @@ import { loadFont as loadJetBrainsMono } from '@remotion/google-fonts/JetBrainsM
 import { ArrayStrip, CodeSync, ComplexityRace } from '../components';
 import { COLORS } from '../constants';
 import { ChapterTitleCard } from './ChapterTitleCard';
+import { BrandWatermark } from './BrandWatermark';
 import { DpGrid } from './DpGrid';
 import type { LongformChapterTimeline, LongformStep } from './types';
 
@@ -29,12 +30,18 @@ export interface LongformChapterProps {
   timeline: LongformChapterTimeline;
 }
 
-const ACCENT_BY_TONE = {
+const ACCENT_BY_TONE: Record<string, string> = {
   neutral: COLORS.brandBlue,
+  blue: COLORS.brandBlue,
   yellow: COLORS.yellow,
   red: COLORS.red,
   green: COLORS.green,
-} as const;
+};
+
+function normalizeArrayTone(tone?: string): 'neutral' | 'yellow' | 'red' | 'green' {
+  if (tone === 'yellow' || tone === 'red' || tone === 'green') return tone;
+  return 'neutral';
+}
 
 function findActiveStep(steps: LongformStep[], frame: number): LongformStep {
   for (let i = 0; i < steps.length; i++) {
@@ -101,7 +108,7 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
         style={{
           width: 1920,
           height: 1080,
-          padding: '32px 48px 28px',
+          padding: '20px 48px 28px',
           boxSizing: 'border-box',
           display: 'flex',
           flexDirection: 'column',
@@ -135,9 +142,10 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              paddingRight: 360,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0 }}>
               <span
                 style={{
                   padding: '6px 16px',
@@ -148,6 +156,7 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
                   fontSize: 18,
                   fontWeight: 700,
                   color: COLORS.brandBlue,
+                  flexShrink: 0,
                 }}
               >
                 {timeline.chapter.label}
@@ -158,6 +167,9 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
                   fontSize: 22,
                   fontWeight: 700,
                   color: COLORS.text,
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
                 }}
               >
                 {isTitleCard ? timeline.episode.title : activeStep.title}
@@ -174,25 +186,12 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
                     fontWeight: 600,
                     color: COLORS.textMuted,
                     textTransform: 'uppercase',
+                    flexShrink: 0,
                   }}
                 >
                   {activeStep.phaseLabel}
                 </span>
               )}
-            </div>
-
-            <div
-              style={{
-                fontFamily: "'Inter', sans-serif",
-                fontSize: 21,
-                fontWeight: 700,
-                color: COLORS.text,
-              }}
-            >
-              {timeline.episode.handle}{' '}
-              <span style={{ color: COLORS.brandIndigo }}>
-                • {timeline.episode.series}
-              </span>
             </div>
           </div>
         </div>
@@ -238,26 +237,50 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
               minHeight: 0,
             }}
           >
-            {/* LEFT COLUMN: CodeSync */}
-            <div
-              style={{
-                width: 820,
-                flexShrink: 0,
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'center',
-                gap: 18,
-                transform: `translateY(${(1 - headerIn) * 12}px)`,
-                opacity: Math.min(1, headerIn + 0.25),
-              }}
-            >
-              <CodeSync
-                filename={codeSpec.filename}
-                lines={codeSpec.lines}
-                activeLines={activeStep.activeLines ?? []}
-                stepFrame={stepFrame}
-                containerWidth={820}
-              />
+            {/* LEFT COLUMN: CodeSync (auto-fits long lines without clipping) */}
+            {(() => {
+              const leftPaneWidth = 860;
+              const maxLineLen = codeSpec.lines.reduce(
+                (mx, ln) => Math.max(mx, ln.length),
+                0
+              );
+              const neededCodeWidth = Math.max(leftPaneWidth, Math.ceil(maxLineLen * 15.6 + 120));
+              const codeScale = Math.min(1, leftPaneWidth / neededCodeWidth);
+              return (
+                <div
+                  style={{
+                    width: leftPaneWidth,
+                    flexShrink: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'center',
+                    gap: 18,
+                    transform: `translateY(${(1 - headerIn) * 12}px)`,
+                    opacity: Math.min(1, headerIn + 0.25),
+                  }}
+                >
+                  <div
+                    style={{
+                      width: leftPaneWidth,
+                      overflow: 'visible',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: neededCodeWidth,
+                        transform: codeScale < 1 ? `scale(${codeScale})` : undefined,
+                        transformOrigin: 'left center',
+                      }}
+                    >
+                      <CodeSync
+                        filename={codeSpec.filename}
+                        lines={codeSpec.lines}
+                        activeLines={activeStep.activeLines ?? []}
+                        stepFrame={stepFrame}
+                        containerWidth={neededCodeWidth}
+                      />
+                    </div>
+                  </div>
 
               {activeStep.bullets && activeStep.bullets.length > 0 && (
                 <div
@@ -297,7 +320,9 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
                   ))}
                 </div>
               )}
-            </div>
+                </div>
+              );
+            })()}
 
             {/* RIGHT COLUMN: Visual Stage (1D array/dp[], 2D DpGrid, and/or ComplexityRace) */}
             <div
@@ -329,7 +354,7 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
                   expressionBadge={
                     activeStep.dpGrid ? undefined : activeStep.expressionBadge
                   }
-                  expressionTone={activeStep.expressionTone}
+                  expressionTone={normalizeArrayTone(activeStep.expressionTone)}
                   title={activeStep.arrayTitle ?? 'ARRAY / DP[]'}
                 />
               )}
@@ -387,6 +412,13 @@ export const LongformChapter: React.FC<LongformChapterProps> = ({ timeline }) =>
           {activeStep.caption}
         </div>
       </div>
+
+      {/* Persistent anti-reupload watermark fixed across every scene */}
+      <BrandWatermark
+        series={timeline.episode.series}
+        handle={timeline.episode.handle}
+        opacity={0.72}
+      />
     </AbsoluteFill>
   );
 };

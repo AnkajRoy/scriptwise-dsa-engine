@@ -61,7 +61,7 @@ export interface LongformStep {
   cellStates?: Record<string, CellState>;
   pointers?: PointerSpec[];
   expressionBadge?: string;
-  expressionTone?: 'neutral' | 'yellow' | 'red' | 'green';
+  expressionTone?: 'neutral' | 'blue' | 'yellow' | 'red' | 'green';
   dpGrid?: DpGridSpec;
   complexity?: ComplexityConfig;
   bullets?: string[];

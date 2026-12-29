@@ -12,6 +12,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import sys
 import time
@@ -34,7 +35,11 @@ TTS_STYLE_PREFIX = (
     "Warm, confident, natural Indian male tech creator explaining to a friend, "
     "moderate brisk pace, clear Hinglish pronunciation, crisp energy:"
 )
-DEFAULT_RETRY_DELAYS = (5, 15, 30, 60)
+DEFAULT_RETRY_DELAYS = (5, 15, 30, 60, 90)
+STEP_BREATH_GAP_SEC = 0.35
+TITLE_CARD_GAP_SEC = 0.60
+FINAL_TAIL_PAD_SEC = 0.25
+STEP_API_DELAY_SEC = 0.6
 
 
 def parse_sample_rate(mime_type: str, default: int = DEFAULT_SAMPLE_RATE) -> int:
@@ -109,7 +114,7 @@ def generate_tts_wav(script_text: str, api_key: str) -> tuple[bytes, int]:
                 delay = (
                     float(retry_after)
                     if retry_after and retry_after.replace(".", "", 1).isdigit()
-                    else float(DEFAULT_RETRY_DELAYS[attempt])
+                    else float(DEFAULT_RETRY_DELAYS[attempt]) + random.uniform(0.5, 3.0)
                 )
                 print(
                     f"[LONGFORM-TTS] HTTP {resp.status_code} on attempt {attempt + 1}. "
@@ -166,6 +171,76 @@ def write_wav_samples(wav_path: Path, samples: np.ndarray, sample_rate: int) -> 
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm.tobytes())
+
+
+def wav_bytes_to_samples(wav_bytes: bytes) -> tuple[np.ndarray, int]:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        sample_rate = wf.getframerate()
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+    if sampwidth == 2:
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sampwidth == 1:
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+    if n_channels > 1:
+        data = data.reshape(-1, n_channels).mean(axis=1)
+    return data, sample_rate
+
+
+def resample_if_needed(samples: np.ndarray, src_sr: int, target_sr: int) -> np.ndarray:
+    if src_sr == target_sr or len(samples) == 0:
+        return samples
+    new_len = max(1, int(round(len(samples) * (target_sr / float(src_sr)))))
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+def trim_dead_silence(
+    samples: np.ndarray,
+    sample_rate: int,
+    window_ms: float = 10.0,
+    threshold_ratio: float = 0.03,
+    min_threshold: float = 0.004,
+    pad_head_ms: float = 60.0,
+    pad_tail_ms: float = 110.0,
+    fade_ms: float = 10.0,
+) -> np.ndarray:
+    """Gently trim only dead leading/trailing silence without clipping word endings."""
+    if len(samples) == 0:
+        return samples
+    win = max(1, int(sample_rate * window_ms / 1000.0))
+    n_wins = len(samples) // win
+    if n_wins == 0:
+        return samples
+
+    rms = np.sqrt(np.mean(samples[: n_wins * win].reshape(n_wins, win) ** 2, axis=1))
+    peak = float(np.percentile(rms, 95)) if np.any(rms > 0) else 0.0
+    if peak <= 1e-6:
+        return samples
+
+    threshold = max(min_threshold, peak * threshold_ratio)
+    active = np.flatnonzero(rms >= threshold)
+    if len(active) == 0:
+        return samples
+
+    first_sample = int(active[0]) * win
+    last_sample = min(len(samples), (int(active[-1]) + 1) * win)
+
+    pad_head = int(round(sample_rate * pad_head_ms / 1000.0))
+    pad_tail = int(round(sample_rate * pad_tail_ms / 1000.0))
+    start = max(0, first_sample - pad_head)
+    end = min(len(samples), last_sample + pad_tail)
+    trimmed = samples[start:end].copy()
+
+    fade_n = min(int(round(sample_rate * fade_ms / 1000.0)), len(trimmed) // 4)
+    if fade_n > 1:
+        trimmed[:fade_n] *= np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        trimmed[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+    return trimmed
 
 
 def detect_speech_pauses(
@@ -424,6 +499,96 @@ def build_dry_run_duration(steps: list[dict[str, Any]]) -> float:
     return round(max(8.0, total_words / 2.5 + len(steps) * 0.4), 2)
 
 
+def assemble_chapter_steps_and_audio(
+    steps: list[dict[str, Any]],
+    api_key: str | None,
+    dry_run: bool,
+    fps: int = FPS,
+) -> tuple[np.ndarray, int, list[dict[str, Any]], int, str]:
+    """Synthesize per-step Rasalgethi audio, gently trim dead silence, insert exact
+    0.60s gap after title cards and 0.35s breath gaps between visual steps, and emit
+    sample-exact step boundaries with zero audio/visual drift.
+    """
+    sample_rate = DEFAULT_SAMPLE_RATE
+    chunks: list[np.ndarray] = []
+    step_spans: list[tuple[int, int]] = []
+    cursor_sample = 0
+
+    for i, step in enumerate(steps):
+        is_last = i == len(steps) - 1
+        text = (step.get("narration") or step.get("caption") or "").strip()
+        gap_sec = (
+            FINAL_TAIL_PAD_SEC
+            if is_last
+            else (TITLE_CARD_GAP_SEC if step.get("kind") == "title_card" else STEP_BREATH_GAP_SEC)
+        )
+
+        if dry_run:
+            words = len(text.split())
+            raw_dur = max(2.2, words / 2.5)
+            raw_samples = np.zeros(int(round(raw_dur * sample_rate)), dtype=np.float32)
+            trimmed_samples = raw_samples
+            mode = "dry-run"
+        else:
+            if not api_key:
+                raise RuntimeError("GEMINI_API_KEY env var is required (or pass --dry-run).")
+            if i > 0 and STEP_API_DELAY_SEC > 0:
+                time.sleep(STEP_API_DELAY_SEC)
+            wav_bytes, sr = generate_tts_wav(text, api_key)
+            raw_samples, sr = wav_bytes_to_samples(wav_bytes)
+            if i == 0:
+                sample_rate = sr
+            else:
+                raw_samples = resample_if_needed(raw_samples, sr, sample_rate)
+            trimmed_samples = trim_dead_silence(raw_samples, sample_rate)
+            mode = "gemini-tts"
+
+        raw_sec = len(raw_samples) / float(sample_rate)
+        trimmed_sec = len(trimmed_samples) / float(sample_rate)
+        gap_samples = np.zeros(int(round(gap_sec * sample_rate)), dtype=np.float32)
+
+        step_start = cursor_sample
+        chunks.append(trimmed_samples)
+        cursor_sample += len(trimmed_samples)
+        chunks.append(gap_samples)
+        cursor_sample += len(gap_samples)
+        step_end = cursor_sample
+        step_spans.append((step_start, step_end))
+
+        print(
+            f"[LONGFORM-TTS]   step {i + 1}/{len(steps)} ({step['kind']}): "
+            f"raw={raw_sec:.2f}s -> trimmed={trimmed_sec:.2f}s + gap={gap_sec:.2f}s",
+            flush=True,
+        )
+
+    master = np.concatenate(chunks) if chunks else np.zeros(sample_rate, dtype=np.float32)
+    duration_sec = len(master) / float(sample_rate)
+    total_frames = max(len(steps), int(round(duration_sec * fps)))
+
+    frame_bounds = [0]
+    for i in range(len(step_spans) - 1):
+        end_sec = step_spans[i][1] / float(sample_rate)
+        f = int(round(end_sec * fps))
+        remaining = len(step_spans) - 1 - i
+        f = max(frame_bounds[-1] + 1, min(total_frames - remaining, f))
+        frame_bounds.append(f)
+    frame_bounds.append(total_frames)
+
+    mapped: list[dict[str, Any]] = []
+    for i, step in enumerate(steps):
+        sf = frame_bounds[i]
+        ef = frame_bounds[i + 1]
+        entry = dict(step)
+        entry["startFrame"] = sf
+        entry["endFrame"] = ef
+        entry["durationInFrames"] = ef - sf
+        entry["startSec"] = round(sf / float(fps), 4)
+        entry["endSec"] = round(ef / float(fps), 4)
+        mapped.append(entry)
+
+    return master, sample_rate, mapped, total_frames, ("dry-run" if dry_run else "gemini-tts")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Generate Rasalgethi TTS + synced timeline.json for one 16:9 long-form chapter."
@@ -460,7 +625,8 @@ def main() -> int:
 
     print(
         f"[LONGFORM-TTS] Using voice={LOCKED_VOICE_NAME} | lang={LOCKED_LANGUAGE} | "
-        f"atempo={LOCKED_ATEMPO} | chapter={args.chapter_index + 1}/{len(chapters)} ({chapter_title})",
+        f"atempo={LOCKED_ATEMPO} | gaps=(step={STEP_BREATH_GAP_SEC:.2f}s, title_card={TITLE_CARD_GAP_SEC:.2f}s) | "
+        f"chapter={args.chapter_index + 1}/{len(chapters)} ({chapter_title})",
         flush=True,
     )
 
@@ -471,31 +637,21 @@ def main() -> int:
     timeline_path = out_dir / "timeline.json"
     meta_path = out_dir / "meta.json"
 
-    narration_script = "\n\n".join(
-        (s.get("narration") or s.get("caption") or "").strip()
-        for s in steps
-        if (s.get("narration") or s.get("caption") or "").strip()
-    )
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not args.dry_run and not api_key:
+        print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
+        return 1
 
-    if args.dry_run:
-        sample_rate = DEFAULT_SAMPLE_RATE
-        duration_sec = build_dry_run_duration(steps)
-        vo_samples = np.zeros(int(round(duration_sec * sample_rate)), dtype=np.float32)
-        write_wav_samples(vo_path, vo_samples, sample_rate)
-        mode = "dry-run"
-    else:
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
-            return 1
-        wav_bytes, sample_rate = generate_tts_wav(narration_script, api_key)
-        vo_path.write_bytes(wav_bytes)
-        vo_samples, sample_rate = load_wav_samples(vo_path)
-        duration_sec = len(vo_samples) / float(sample_rate)
-        mode = "gemini-tts"
+    vo_samples, sample_rate, mapped_steps, total_frames, mode = assemble_chapter_steps_and_audio(
+        steps=steps,
+        api_key=api_key,
+        dry_run=args.dry_run,
+        fps=FPS,
+    )
+    write_wav_samples(vo_path, vo_samples, sample_rate)
+    duration_sec = len(vo_samples) / float(sample_rate)
 
     pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
-    mapped_steps, total_frames = map_steps_to_timeline(steps, duration_sec, pauses_sec, FPS)
     # Keep first 3.5s of chapter 0 free of SFX; gentle transitions on later chapters.
     guard_sec = 3.5 if args.chapter_index == 0 else 0.0
     sfx_samples = synthesize_sfx(mapped_steps, len(vo_samples), sample_rate, guard_sec)

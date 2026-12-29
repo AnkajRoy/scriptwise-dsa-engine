@@ -24,6 +24,7 @@ concurrency:
 
 env:
   LONGFORM_QUEUE_FOLDER_NAME: "ScriptWise_Longform_Queue"
+  LONGFORM_QUEUE_FOLDER_ID: "1b5kFcn73iRTj8_VgHvo-X1pBrPKfO0KV"
   LONGFORM_DONE_FOLDER_NAME: "ScriptWise_Longform_Done"
   PUBLISH_MODE: ${{ github.event.inputs.publish_mode || vars.PUBLISH_MODE || 'review' }}
 
@@ -56,7 +57,7 @@ jobs:
         env:
           GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
           INPUT_EPISODE: ${{ github.event.inputs.episode_path }}
-          LONGFORM_QUEUE_FOLDER_ID: ${{ vars.LONGFORM_QUEUE_FOLDER_ID }}
+          LONGFORM_QUEUE_FOLDER_ID: ${{ vars.LONGFORM_QUEUE_FOLDER_ID || env.LONGFORM_QUEUE_FOLDER_ID }}
         run: |
           set -euo pipefail
           echo "found=false" >> "$GITHUB_OUTPUT"
