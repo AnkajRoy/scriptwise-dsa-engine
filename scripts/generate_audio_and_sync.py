@@ -30,8 +30,8 @@ VIDEO_HEIGHT = 1920
 DEFAULT_SAMPLE_RATE = 24000
 SFX_START_AFTER_SEC = 3.5
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
-DEFAULT_VOICE_NAME = "Orus"
-GEMINI_VOICE_NAME = "Orus"
+DEFAULT_VOICE_NAME = "Rasalgethi"
+GEMINI_VOICE_NAME = "Rasalgethi"
 DEFAULT_TTS_ATEMPO = 1.0
 TTS_STYLE_PREFIX = (
     "Warm, confident, natural Indian male tech creator explaining to a friend, "
@@ -842,7 +842,7 @@ def main() -> int:
     parser.add_argument(
         "--voice",
         default=None,
-        help="Gemini TTS voice name (defaults to TTS_VOICE env var or Orus)",
+        help="Gemini TTS voice name (defaults to TTS_VOICE env var or Rasalgethi)",
     )
     parser.add_argument(
         "--atempo",
