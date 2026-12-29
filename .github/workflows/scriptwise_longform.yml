@@ -1,0 +1,250 @@
+name: ScriptWise Longform YouTube Factory
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_path:
+        description: "Optional local multi-chapter JSON path (e.g. longform_examples/lcs_dp_longform.json). Leave empty to poll ScriptWise_Longform_Queue on Drive."
+        required: false
+        default: ""
+      publish_mode:
+        description: "YouTube privacy mode: review (private) or auto (public)"
+        required: false
+        type: choice
+        options:
+          - review
+          - auto
+        default: review
+  schedule:
+    - cron: "30 4 * * *"  # Daily poll of ScriptWise_Longform_Queue at 10:00 AM IST
+
+concurrency:
+  group: scriptwise-longform
+  cancel-in-progress: false
+
+env:
+  LONGFORM_QUEUE_FOLDER_NAME: "ScriptWise_Longform_Queue"
+  LONGFORM_DONE_FOLDER_NAME: "ScriptWise_Longform_Done"
+  PUBLISH_MODE: ${{ github.event.inputs.publish_mode || vars.PUBLISH_MODE || 'review' }}
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      found: ${{ steps.episode.outputs.found }}
+      episode_path: ${{ steps.episode.outputs.episode_path }}
+      drive_file_id: ${{ steps.episode.outputs.drive_file_id }}
+      queue_folder_id: ${{ steps.episode.outputs.queue_folder_id }}
+      chapter_count: ${{ steps.episode.outputs.chapter_count }}
+      matrix: ${{ steps.episode.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve multi-chapter JSON (manual or ScriptWise_Longform_Queue)
+        id: episode
+        env:
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          INPUT_EPISODE: ${{ github.event.inputs.episode_path }}
+          LONGFORM_QUEUE_FOLDER_ID: ${{ vars.LONGFORM_QUEUE_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          echo "found=false" >> "$GITHUB_OUTPUT"
+          echo "episode_path=" >> "$GITHUB_OUTPUT"
+          echo "drive_file_id=" >> "$GITHUB_OUTPUT"
+          echo "queue_folder_id=" >> "$GITHUB_OUTPUT"
+          echo "chapter_count=0" >> "$GITHUB_OUTPUT"
+          echo "matrix=[]" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_EPISODE" ] && [ -f "$INPUT_EPISODE" ]; then
+            echo "Selected manual longform episode: $INPUT_EPISODE"
+            python3 scripts/longform_drive.py matrix --episode "$INPUT_EPISODE"
+            exit 0
+          fi
+
+          if [ -n "${GOOGLE_DRIVE_CREDENTIALS:-}" ]; then
+            python3 scripts/longform_drive.py fetch \
+              --queue-folder-name "$LONGFORM_QUEUE_FOLDER_NAME" \
+              --queue-folder-id "${LONGFORM_QUEUE_FOLDER_ID:-}" \
+              --dest-dir longform_queue
+            exit 0
+          fi
+
+          echo "::warning::GOOGLE_DRIVE_CREDENTIALS secret is not configured; cannot poll $LONGFORM_QUEUE_FOLDER_NAME."
+
+      - name: Upload resolved episode JSON artifact
+        if: steps.episode.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: longform-episode
+          path: ${{ steps.episode.outputs.episode_path }}
+          retention-days: 7
+
+  render-chapters:
+    needs: resolve
+    if: needs.resolve.outputs.found == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: true
+      matrix:
+        include: ${{ fromJson(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Node dependencies & Remotion browser
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npx remotion browser ensure
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download episode JSON
+        uses: actions/download-artifact@v4
+        with:
+          name: longform-episode
+          path: longform_work
+
+      - name: Generate chapter TTS (Rasalgethi, hi-IN, atempo=1.0) & synced timeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          EP_FILE=$(find longform_work -maxdepth 1 -name '*.json' | head -n 1)
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            python3 scripts/longform_tts_sync.py \
+              --episode "$EP_FILE" \
+              --chapter-index "${{ matrix.index }}" \
+              --output-dir public/longform
+          else
+            echo "::warning::GEMINI_API_KEY not set; running dry-run preview for chapter ${{ matrix.padded_index }}."
+            python3 scripts/longform_tts_sync.py \
+              --episode "$EP_FILE" \
+              --chapter-index "${{ matrix.index }}" \
+              --output-dir public/longform \
+              --dry-run
+          fi
+          cp public/longform/meta.json "public/longform/meta_${{ matrix.padded_index }}.json"
+
+      - name: Render 1920x1080 chapter ${{ matrix.padded_index }} with Remotion
+        run: |
+          mkdir -p out
+          npx remotion render src/longform/index.ts ScriptWiseLongform \
+            "out/chapter_${{ matrix.padded_index }}.mp4" \
+            --codec=h264 \
+            --pixel-format=yuv420p
+
+      - name: Upload chapter artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: longform-chapter-${{ matrix.padded_index }}
+          path: |
+            out/chapter_${{ matrix.padded_index }}.mp4
+            public/longform/meta_${{ matrix.padded_index }}.json
+          retention-days: 7
+
+  concat-and-publish:
+    needs: [resolve, render-chapters]
+    if: needs.resolve.outputs.found == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+
+      - name: Download episode JSON & all rendered chapters
+        uses: actions/download-artifact@v4
+        with:
+          name: longform-episode
+          path: longform_work
+
+      - name: Download chapter MP4 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: longform-chapter-*
+          path: longform_chapters
+
+      - name: Concatenate chapters & upload to YouTube (resumable=True, skip Instagram)
+        id: publish
+        env:
+          PUBLISH_MODE: ${{ env.PUBLISH_MODE }}
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          EP_FILE=$(find longform_work -maxdepth 1 -name '*.json' | head -n 1)
+          EXTRA_ARGS=""
+          if [ -n "${{ needs.resolve.outputs.drive_file_id }}" ]; then
+            EXTRA_ARGS="--drive-file-id ${{ needs.resolve.outputs.drive_file_id }}"
+          fi
+          python3 scripts/longform_concat_and_publish.py \
+            --episode "$EP_FILE" \
+            --chapters-dir longform_chapters \
+            --output out/longform_final.mp4 \
+            $EXTRA_ARGS
+
+      - name: Upload final 16:9 MP4 backup artifact
+        if: always() && hashFiles('out/longform_final.mp4') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: scriptwise-longform-${{ github.run_number }}
+          path: |
+            out/longform_final.mp4
+            out/chapters_description.txt
+          retention-days: 30
+
+      - name: Move completed episode to ScriptWise_Longform_Done on Drive
+        if: always() && needs.resolve.outputs.drive_file_id != '' && steps.publish.outputs.youtube_done == 'true'
+        env:
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          LONGFORM_DONE_FOLDER_ID: ${{ vars.LONGFORM_DONE_FOLDER_ID }}
+        run: |
+          python3 scripts/longform_drive.py complete \
+            --file-id "${{ needs.resolve.outputs.drive_file_id }}" \
+            --queue-folder-id "${{ needs.resolve.outputs.queue_folder_id }}" \
+            --done-folder-name "$LONGFORM_DONE_FOLDER_NAME" \
+            --done-folder-id "${LONGFORM_DONE_FOLDER_ID:-}"

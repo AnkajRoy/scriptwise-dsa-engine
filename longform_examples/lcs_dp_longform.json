@@ -1,0 +1,233 @@
+{
+  "id": "dp_lcs_masterclass",
+  "series": "ScriptWise",
+  "handle": "@stackbyankaj",
+  "title": "Dynamic Programming Masterclass: Climbing Stairs (1D) & LCS (2D DP)",
+  "subtitle": "Complete Visual Intuition in Hinglish",
+  "youtube": {
+    "title": "Dynamic Programming Visualized: 1D dp[] + 2D DP Grid (LCS) in Hinglish",
+    "description": "Learn Dynamic Programming visually with @stackbyankaj • ScriptWise!\n\nIn this deep dive we cover:\n• 1D DP state transitions using dp[] array strip\n• 2D DP grid filling with up, left, and diagonal dependency arrows\n• Exact Python implementation side-by-side with live dry-run animations\n\nFollow @stackbyankaj for more visual DSA breakdowns!",
+    "tags": [
+      "dynamic programming",
+      "longest common subsequence",
+      "2d dp grid",
+      "dp in hinglish",
+      "coding interview",
+      "leetcode python",
+      "dsa tutorial",
+      "scriptwise",
+      "stackbyankaj"
+    ],
+    "categoryId": "27"
+  },
+  "chapters": [
+    {
+      "id": "intro",
+      "title": "Why Dynamic Programming?",
+      "subtitle": "From overlapping recursion to blazing-fast tables",
+      "code": {
+        "filename": "climbing_stairs.py",
+        "language": "python",
+        "lines": [
+          "def climb_stairs(n):",
+          "    dp = [0] * (n + 1)",
+          "    dp[0], dp[1] = 1, 1",
+          "    for i in range(2, n + 1):",
+          "        dp[i] = dp[i - 1] + dp[i - 2]",
+          "    return dp[n]"
+        ]
+      },
+      "steps": [
+        {
+          "id": "ch1_title",
+          "kind": "title_card",
+          "title": "Why Dynamic Programming?",
+          "subtitle": "Stop recomputing the same subproblems again and again",
+          "caption": "Welcome to ScriptWise! Aaj hum 1D aur 2D DP ko visually samjhenge.",
+          "narration": "Welcome to ScriptWise! Aaj hum Dynamic Programming ko step by step visually decode karenge — pehle 1D dp array, phir 2D DP grid with dependency arrows.",
+          "sfx": "whoosh"
+        },
+        {
+          "id": "ch1_dp_base",
+          "kind": "visual",
+          "phaseLabel": "1D DP BASE",
+          "title": "Initialize dp[0] and dp[1]",
+          "caption": "Base cases fill karo: dp[0] = 1 aur dp[1] = 1.",
+          "narration": "Sabse pehle 1D example dekhte hain: Climbing Stairs. Base cases hain dp of 0 equal to 1, aur dp of 1 equal to 1.",
+          "activeLines": [2, 3],
+          "arrayTitle": "1D DP[] TABLE (n = 5)",
+          "array": [1, 1, 0, 0, 0, 0],
+          "cellStates": { "0": "blue", "1": "blue" },
+          "pointers": [{ "id": "L", "label": "i", "index": 1, "prevIndex": 0, "position": "top" }],
+          "expressionBadge": "dp[0] = 1, dp[1] = 1",
+          "expressionTone": "neutral"
+        },
+        {
+          "id": "ch1_dp_fill",
+          "kind": "visual",
+          "phaseLabel": "TRANSITION",
+          "title": "Fill dp[i] = dp[i-1] + dp[i-2]",
+          "caption": "Har step pichle do steps ka sum hai — O(n) time mein table complete!",
+          "narration": "Ab loop chalao: dp of i equal to dp of i minus 1 plus dp of i minus 2. Dekho kaise 2, 3, 5, aur final answer 8 fill hota hai!",
+          "activeLines": [4, 5, 6],
+          "arrayTitle": "1D DP[] TABLE (COMPLETE)",
+          "array": [1, 1, 2, 3, 5, 8],
+          "cellStates": { "3": "yellow", "4": "yellow", "5": "green" },
+          "pointers": [{ "id": "R", "label": "ans", "index": 5, "prevIndex": 1, "position": "top" }],
+          "expressionBadge": "dp[5] = dp[4] + dp[3] = 5 + 3 = 8 ✓",
+          "expressionTone": "green",
+          "sfx": "match"
+        }
+      ]
+    },
+    {
+      "id": "lcs_2d_grid",
+      "title": "2D DP Grid: Longest Common Subsequence",
+      "subtitle": "Visualizing up, left, and diagonal lookups",
+      "code": {
+        "filename": "lcs.py",
+        "language": "python",
+        "lines": [
+          "def lcs(a, b):",
+          "    m, n = len(a), len(b)",
+          "    dp = [[0]*(n+1) for _ in range(m+1)]",
+          "    for i in range(1, m+1):",
+          "        for j in range(1, n+1):",
+          "            if a[i-1] == b[j-1]:",
+          "                dp[i][j] = 1 + dp[i-1][j-1]",
+          "            else:",
+          "                dp[i][j] = max(dp[i-1][j], dp[i][j-1])",
+          "    return dp[m][n]"
+        ]
+      },
+      "steps": [
+        {
+          "id": "ch2_title",
+          "kind": "title_card",
+          "title": "2D DP Grid: LCS",
+          "subtitle": "Row/column lookups with diagonal, up & left arrows",
+          "caption": "Ab aate hain classic 2D DP problem pe: Longest Common Subsequence.",
+          "narration": "Ab chalte hain 2D DP grid pe! Strings hain A B C aur A C E — hume longest common subsequence nikalna hai.",
+          "sfx": "whoosh"
+        },
+        {
+          "id": "ch2_mismatch",
+          "kind": "visual",
+          "phaseLabel": "UP vs LEFT",
+          "title": "Mismatch → max(up, left)",
+          "caption": "B != C hai, toh up cell aur left cell ka maximum pick karo!",
+          "narration": "Jab characters match nahi karte, jaise B aur C, hum up cell aur left cell dekhte hain aur dono ka maximum copy karte hain.",
+          "activeLines": [8, 9],
+          "expressionTone": "yellow",
+          "dpGrid": {
+            "title": "DP GRID (ABC vs ACE)",
+            "rowLabels": ["\"\"", "A", "B", "C"],
+            "colLabels": ["\"\"", "A", "C", "E"],
+            "values": [
+              [0, 0, 0, 0],
+              [0, 1, 1, 1],
+              [0, 1, 1, ""],
+              [0, "", "", ""]
+            ],
+            "activeCell": [2, 2],
+            "cellStates": {
+              "1,2": "blue",
+              "2,1": "purple",
+              "2,2": "yellow"
+            },
+            "arrows": [
+              { "from": [1, 2], "to": [2, 2], "label": "up", "color": "#38BDF8" },
+              { "from": [2, 1], "to": [2, 2], "label": "left", "color": "#818CF8" }
+            ],
+            "formula": "dp[i][j] = max(dp[i-1][j], dp[i][j-1])"
+          }
+        },
+        {
+          "id": "ch2_match",
+          "kind": "visual",
+          "phaseLabel": "DIAGONAL + 1",
+          "title": "Match → Diagonal + 1",
+          "caption": "C == C match! Diagonal dp[2][1] = 1 mein +1 add karke 2 likho!",
+          "narration": "Aur jab characters match kar jaayein, jaise C aur C, toh diagonal cell mein 1 add kar do — value ban jaati hai 2!",
+          "activeLines": [6, 7],
+          "expressionTone": "green",
+          "sfx": "match",
+          "dpGrid": {
+            "title": "DP GRID (ABC vs ACE)",
+            "rowLabels": ["\"\"", "A", "B", "C"],
+            "colLabels": ["\"\"", "A", "C", "E"],
+            "values": [
+              [0, 0, 0, 0],
+              [0, 1, 1, 1],
+              [0, 1, 1, 1],
+              [0, 1, 2, ""]
+            ],
+            "activeCell": [3, 2],
+            "cellStates": {
+              "2,1": "blue",
+              "3,2": "green"
+            },
+            "arrows": [
+              { "from": [2, 1], "to": [3, 2], "label": "diag +1", "color": "#34D399" }
+            ],
+            "formula": "dp[i][j] = 1 + dp[i-1][j-1]"
+          }
+        }
+      ]
+    },
+    {
+      "id": "summary",
+      "title": "Complexity & Takeaway",
+      "subtitle": "Exponential recursion → O(m × n) DP table",
+      "steps": [
+        {
+          "id": "ch3_complexity",
+          "kind": "complexity",
+          "phaseLabel": "COMPLEXITY",
+          "title": "Recursion vs 2D DP Table",
+          "caption": "2D DP exponential time ko seedha O(m × n) mein convert kar deta hai!",
+          "narration": "Simple recursion O of 2 power n time leta hai. Lekin 2D DP grid sirf O of m into n time aur space mein answer nikal deta hai!",
+          "expressionTone": "green",
+          "complexity": {
+            "title": "Time Complexity Comparison",
+            "subtitle": "LCS for two strings of length 15",
+            "nLabel": "m = n = 15",
+            "bars": [
+              {
+                "label": "Plain Recursion",
+                "notation": "O(2^(m+n))",
+                "operations": 1073741824,
+                "displayOps": "~1B ops",
+                "ratio": 1.0,
+                "color": "#F87171",
+                "badge": "TLE"
+              },
+              {
+                "label": "2D DP Table",
+                "notation": "O(m × n)",
+                "operations": 225,
+                "displayOps": "225 ops",
+                "ratio": 0.12,
+                "color": "#34D399",
+                "badge": "INSTANT"
+              }
+            ]
+          },
+          "bullets": [
+            "1D DP (Climbing Stairs): O(n) time, O(n) space",
+            "2D DP (LCS): O(m × n) time, O(m × n) space"
+          ]
+        },
+        {
+          "id": "ch3_outro",
+          "kind": "outro",
+          "title": "Subscribe to @stackbyankaj • ScriptWise",
+          "subtitle": "Use the chapter timestamps below to revise any transition anytime!",
+          "caption": "Description mein chapter timestamps save hain — like & subscribe for more visual DSA!",
+          "narration": "Description mein har chapter ka exact timestamp hai revision ke liye. Video pasand aaya toh like karo aur subscribe karo ScriptWise ko!",
+          "sfx": "pop"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+{
+  "version": "1.0.0",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "durationSec": 6.0,
+  "durationInFrames": 180,
+  "episode": {
+    "id": "longform_preview",
+    "series": "ScriptWise",
+    "handle": "@stackbyankaj",
+    "title": "Dynamic Programming Masterclass",
+    "subtitle": "1D & 2D DP Visual Breakdown"
+  },
+  "chapter": {
+    "index": 0,
+    "total": 1,
+    "id": "intro",
+    "label": "CHAPTER 01 / 01",
+    "title": "Longest Common Subsequence",
+    "subtitle": "Code on the left, 2D DP grid on the right",
+    "code": {
+      "filename": "lcs.py",
+      "language": "python",
+      "lines": [
+        "def lcs(a, b):",
+        "    m, n = len(a), len(b)",
+        "    dp = [[0]*(n+1) for _ in range(m+1)]",
+        "    for i in range(1, m+1):",
+        "        for j in range(1, n+1):",
+        "            if a[i-1] == b[j-1]:",
+        "                dp[i][j] = 1 + dp[i-1][j-1]",
+        "            else:",
+        "                dp[i][j] = max(dp[i-1][j], dp[i][j-1])",
+        "    return dp[m][n]"
+      ]
+    }
+  },
+  "audio": {
+    "voFile": null,
+    "sfxFile": null,
+    "sampleRate": 24000,
+    "voice": "Rasalgethi",
+    "language": "hi-IN",
+    "atempo": 1.0,
+    "mode": "none"
+  },
+  "pausesSec": [],
+  "steps": [
+    {
+      "id": "title",
+      "kind": "title_card",
+      "phaseLabel": "INTRO",
+      "title": "Longest Common Subsequence",
+      "subtitle": "Visual 2D DP transition walkthrough in Hinglish",
+      "caption": "Welcome to ScriptWise! Aaj hum 2D Dynamic Programming visually samjhenge.",
+      "narration": "",
+      "startSec": 0.0,
+      "endSec": 2.5,
+      "startFrame": 0,
+      "endFrame": 75,
+      "durationInFrames": 75,
+      "sfx": "none",
+      "expressionTone": "neutral"
+    },
+    {
+      "id": "dp_step",
+      "kind": "visual",
+      "phaseLabel": "2D DP TABLE",
+      "title": "Match → Diagonal + 1",
+      "caption": "a[i-1] == b[j-1] match hua! Diagonal cell dp[i-1][j-1] + 1 lo.",
+      "narration": "",
+      "startSec": 2.5,
+      "endSec": 6.0,
+      "startFrame": 75,
+      "endFrame": 180,
+      "durationInFrames": 105,
+      "sfx": "match",
+      "activeLines": [6, 7],
+      "expressionTone": "green",
+      "dpGrid": {
+        "title": "DP GRID (LCS)",
+        "rowLabels": ["\"\"", "A", "B", "C"],
+        "colLabels": ["\"\"", "A", "C", "E"],
+        "values": [
+          [0, 0, 0, 0],
+          [0, 1, 1, 1],
+          [0, 1, 1, 1],
+          [0, 1, 2, ""]
+        ],
+        "activeCell": [3, 2],
+        "cellStates": {
+          "2,1": "blue",
+          "3,2": "green"
+        },
+        "arrows": [
+          { "from": [2, 1], "to": [3, 2], "label": "diag +1", "color": "#34D399" }
+        ],
+        "formula": "dp[i][j] = 1 + dp[i-1][j-1]"
+      }
+    }
+  ]
+}
