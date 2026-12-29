@@ -126,6 +126,7 @@ def cmd_fetch(queue_folder_name: str, queue_folder_id: str, dest_dir: Path) -> i
                 "drive_file_id": "",
                 "queue_folder_id": "",
                 "chapter_count": "0",
+                "indices": "[]",
                 "matrix": "[]",
             }
         )
@@ -170,6 +171,7 @@ def cmd_fetch(queue_folder_name: str, queue_folder_id: str, dest_dir: Path) -> i
                 "drive_file_id": "",
                 "queue_folder_id": resolved_queue_id,
                 "chapter_count": "0",
+                "indices": "[]",
                 "matrix": "[]",
             }
         )
@@ -193,6 +195,7 @@ def cmd_fetch(queue_folder_name: str, queue_folder_id: str, dest_dir: Path) -> i
     matrix = build_chapter_matrix(episode)
     if not matrix:
         raise RuntimeError(f"Longform episode '{file_name}' contains no 'chapters' array.")
+    indices = [m["index"] for m in matrix]
 
     print(
         f"[LONGFORM-GDRIVE] Downloaded '{file_name}' (id={file_id}) with {len(matrix)} chapter(s) -> {dest_path}",
@@ -206,6 +209,7 @@ def cmd_fetch(queue_folder_name: str, queue_folder_id: str, dest_dir: Path) -> i
             "drive_file_name": file_name,
             "queue_folder_id": resolved_queue_id,
             "chapter_count": str(len(matrix)),
+            "indices": json.dumps(indices),
             "matrix": json.dumps(matrix, ensure_ascii=False),
         }
     )
@@ -220,6 +224,7 @@ def cmd_matrix(episode_path: Path) -> int:
     matrix = build_chapter_matrix(episode)
     if not matrix:
         raise RuntimeError(f"Longform episode '{episode_path}' contains no 'chapters' array.")
+    indices = [m["index"] for m in matrix]
     print(
         f"[LONGFORM-GDRIVE] Prepared matrix for '{episode_path}' with {len(matrix)} chapter(s).",
         flush=True,
@@ -229,6 +234,7 @@ def cmd_matrix(episode_path: Path) -> int:
             "found": "true",
             "episode_path": str(episode_path),
             "chapter_count": str(len(matrix)),
+            "indices": json.dumps(indices),
             "matrix": json.dumps(matrix, ensure_ascii=False),
         }
     )

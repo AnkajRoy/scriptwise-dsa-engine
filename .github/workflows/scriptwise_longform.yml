@@ -38,7 +38,7 @@ jobs:
       drive_file_id: ${{ steps.episode.outputs.drive_file_id }}
       queue_folder_id: ${{ steps.episode.outputs.queue_folder_id }}
       chapter_count: ${{ steps.episode.outputs.chapter_count }}
-      matrix: ${{ steps.episode.outputs.matrix }}
+      indices: ${{ steps.episode.outputs.indices }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,7 +65,7 @@ jobs:
           echo "drive_file_id=" >> "$GITHUB_OUTPUT"
           echo "queue_folder_id=" >> "$GITHUB_OUTPUT"
           echo "chapter_count=0" >> "$GITHUB_OUTPUT"
-          echo "matrix=[]" >> "$GITHUB_OUTPUT"
+          echo "indices=[]" >> "$GITHUB_OUTPUT"
 
           if [ -n "$INPUT_EPISODE" ] && [ -f "$INPUT_EPISODE" ]; then
             echo "Selected manual longform episode: $INPUT_EPISODE"
@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include: ${{ fromJson(needs.resolve.outputs.matrix) }}
+        index: ${{ fromJson(needs.resolve.outputs.indices) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -134,41 +134,47 @@ jobs:
           name: longform-episode
           path: longform_work
 
+      - name: Compute padded chapter index
+        id: ch
+        run: echo "padded=$(printf '%02d' '${{ matrix.index }}')" >> "$GITHUB_OUTPUT"
+
       - name: Generate chapter TTS (Rasalgethi, hi-IN, atempo=1.0) & synced timeline
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           EP_FILE=$(find longform_work -maxdepth 1 -name '*.json' | head -n 1)
+          PADDED="${{ steps.ch.outputs.padded }}"
           if [ -n "${GEMINI_API_KEY:-}" ]; then
             python3 scripts/longform_tts_sync.py \
               --episode "$EP_FILE" \
               --chapter-index "${{ matrix.index }}" \
               --output-dir public/longform
           else
-            echo "::warning::GEMINI_API_KEY not set; running dry-run preview for chapter ${{ matrix.padded_index }}."
+            echo "::warning::GEMINI_API_KEY not set; running dry-run preview for chapter $PADDED."
             python3 scripts/longform_tts_sync.py \
               --episode "$EP_FILE" \
               --chapter-index "${{ matrix.index }}" \
               --output-dir public/longform \
               --dry-run
           fi
-          cp public/longform/meta.json "public/longform/meta_${{ matrix.padded_index }}.json"
+          cp public/longform/meta.json "public/longform/meta_${PADDED}.json"
 
-      - name: Render 1920x1080 chapter ${{ matrix.padded_index }} with Remotion
+      - name: Render 1920x1080 chapter ${{ steps.ch.outputs.padded }} with Remotion
         run: |
           mkdir -p out
+          PADDED="${{ steps.ch.outputs.padded }}"
           npx remotion render src/longform/index.ts ScriptWiseLongform \
-            "out/chapter_${{ matrix.padded_index }}.mp4" \
+            "out/chapter_${PADDED}.mp4" \
             --codec=h264 \
             --pixel-format=yuv420p
 
       - name: Upload chapter artifact
         uses: actions/upload-artifact@v4
         with:
-          name: longform-chapter-${{ matrix.padded_index }}
+          name: longform-chapter-${{ steps.ch.outputs.padded }}
           path: |
-            out/chapter_${{ matrix.padded_index }}.mp4
-            public/longform/meta_${{ matrix.padded_index }}.json
+            out/chapter_${{ steps.ch.outputs.padded }}.mp4
+            public/longform/meta_${{ steps.ch.outputs.padded }}.json
           retention-days: 7
 
   concat-and-publish:
