@@ -37,11 +37,7 @@ TTS_STYLE_PREFIX = (
     "Warm, confident, natural Indian male tech creator explaining to a friend, "
     "moderate brisk pace, clear Hinglish pronunciation, crisp energy:"
 )
-PAUSE_MARKER = "\n\n[long pause]\n\n"
-PAUSE_INSTRUCTION = (
-    "(Whenever you see [long pause], stay completely silent for about 1.2 seconds "
-    "— do NOT speak the words 'long pause' aloud.)"
-)
+PAUSE_MARKER = "\n\n...\n\n"
 DEFAULT_RETRY_DELAYS = (6, 15, 30, 45, 60, 90)
 STEP_BREATH_GAP_SEC = 0.35
 TITLE_CARD_GAP_SEC = 0.60
@@ -71,11 +67,7 @@ def generate_tts_wav(script_text: str, api_key: str) -> tuple[bytes, int]:
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_TTS_MODEL}:generateContent"
     )
-    prompt_text = (
-        f"{TTS_STYLE_PREFIX}\n{PAUSE_INSTRUCTION}\n\n{script_text}"
-        if "[long pause]" in script_text
-        else f"{TTS_STYLE_PREFIX}\n\n{script_text}"
-    )
+    prompt_text = f"{TTS_STYLE_PREFIX}\n\n{script_text}"
     payload = {
         "contents": [
             {
