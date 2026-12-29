@@ -95,9 +95,9 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.found == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         index: ${{ fromJson(needs.resolve.outputs.indices) }}
     steps:

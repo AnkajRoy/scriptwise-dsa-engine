@@ -35,11 +35,11 @@ TTS_STYLE_PREFIX = (
     "Warm, confident, natural Indian male tech creator explaining to a friend, "
     "moderate brisk pace, clear Hinglish pronunciation, crisp energy:"
 )
-DEFAULT_RETRY_DELAYS = (5, 15, 30, 60, 90)
+DEFAULT_RETRY_DELAYS = (6, 15, 30, 45, 60, 90)
 STEP_BREATH_GAP_SEC = 0.35
 TITLE_CARD_GAP_SEC = 0.60
 FINAL_TAIL_PAD_SEC = 0.25
-STEP_API_DELAY_SEC = 0.6
+STEP_API_DELAY_SEC = 1.5
 
 
 def parse_sample_rate(mime_type: str, default: int = DEFAULT_SAMPLE_RATE) -> int:
@@ -107,7 +107,18 @@ def generate_tts_wav(script_text: str, api_key: str) -> tuple[bytes, int]:
                                     return raw, wf.getframerate()
                             sample_rate = parse_sample_rate(mime, DEFAULT_SAMPLE_RATE)
                             return pcm_bytes_to_wav(raw, sample_rate), sample_rate
-                raise RuntimeError(f"Gemini TTS response contained no audio data: {data}")
+                last_error = RuntimeError(f"Gemini TTS response contained no audio data: {data}")
+                if attempt < len(DEFAULT_RETRY_DELAYS):
+                    delay = float(DEFAULT_RETRY_DELAYS[attempt]) + random.uniform(1.0, 4.0)
+                    print(
+                        f"[LONGFORM-TTS] Empty audio (finishReason OTHER?) on attempt {attempt + 1}. "
+                        f"Retrying in {delay:.1f}s...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise last_error
 
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(DEFAULT_RETRY_DELAYS):
                 retry_after = resp.headers.get("Retry-After")
@@ -641,6 +652,11 @@ def main() -> int:
     if not args.dry_run and not api_key:
         print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
         return 1
+
+    if not args.dry_run and args.chapter_index > 0:
+        stagger = args.chapter_index * 2.5
+        print(f"[LONGFORM-TTS] Staggering start by {stagger:.1f}s to avoid parallel RPM spikes.", flush=True)
+        time.sleep(stagger)
 
     vo_samples, sample_rate, mapped_steps, total_frames, mode = assemble_chapter_steps_and_audio(
         steps=steps,
