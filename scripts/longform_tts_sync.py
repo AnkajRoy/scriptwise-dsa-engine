@@ -42,7 +42,7 @@ DEFAULT_RETRY_DELAYS = (6, 15, 30, 45, 60, 90)
 STEP_BREATH_GAP_SEC = 0.35
 TITLE_CARD_GAP_SEC = 0.60
 FINAL_TAIL_PAD_SEC = 0.25
-CHAPTER_API_DELAY_SEC = 2.0
+CHAPTER_API_DELAY_SEC = 25.0  # Stay strictly under 3 RPM free-tier limit
 SPLIT_WINDOW_TOLERANCE = 0.35  # ±35% around expected word-count cumulative position
 
 
