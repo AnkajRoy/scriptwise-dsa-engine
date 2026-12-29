@@ -30,19 +30,18 @@ VIDEO_HEIGHT = 1920
 DEFAULT_SAMPLE_RATE = 24000
 SFX_START_AFTER_SEC = 3.5
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
-DEFAULT_VOICE_NAME = "Puck"
-GEMINI_VOICE_NAME = os.environ.get("TTS_VOICE", DEFAULT_VOICE_NAME).strip() or DEFAULT_VOICE_NAME
-DEFAULT_TTS_ATEMPO = 1.06
+DEFAULT_VOICE_NAME = "Orus"
+GEMINI_VOICE_NAME = "Orus"
+DEFAULT_TTS_ATEMPO = 1.0
 TTS_STYLE_PREFIX = (
-    "Speak in a warm, natural, friendly Indian tech creator voice having a casual "
-    "conversation in Hinglish. Use natural breathing pauses, lively pitch variation, "
-    "and a relaxed smile — never robotic or newsreader-like:"
+    "Warm, confident, natural Indian male tech creator explaining to a friend, "
+    "moderate brisk pace, clear Hinglish pronunciation, crisp energy:"
 )
 DEFAULT_RETRY_DELAYS = (5, 15, 30, 60)
 
 
 def apply_atempo(wav_path: Path, tempo: float) -> None:
-    """Apply gentle ffmpeg atempo speedup (e.g. 1.06) to WAV in-place without pitch shift."""
+    """Apply optional ffmpeg atempo adjustment to WAV in-place (no-op at 1.0)."""
     if abs(tempo - 1.0) < 1e-3:
         return
     if not (0.5 <= tempo <= 2.0):
@@ -742,6 +741,10 @@ def normalize_episode(raw_episode: dict[str, Any]) -> dict[str, Any]:
             "expressionTone": expression_tone,
             "activeLines": _infer_active_lines(s, code_lines),
         }
+        if s.get("array") is not None:
+            norm_step["array"] = list(s["array"])
+        elif s.get("arrayValues") is not None:
+            norm_step["array"] = list(s["arrayValues"])
         if scene == "complexity_race" and complexity_cfg:
             norm_step["complexity"] = complexity_cfg
             comp = ep.get("complexity") or {}
@@ -839,13 +842,13 @@ def main() -> int:
     parser.add_argument(
         "--voice",
         default=None,
-        help="Gemini TTS voice name (defaults to TTS_VOICE env var, episode.voice, or Puck)",
+        help="Gemini TTS voice name (defaults to TTS_VOICE env var or Orus)",
     )
     parser.add_argument(
         "--atempo",
         type=float,
         default=None,
-        help="Optional ffmpeg atempo speedup (defaults to TTS_ATEMPO env var or 1.06)",
+        help="Optional ffmpeg atempo speedup (defaults to TTS_ATEMPO env var or 1.0)",
     )
     args = parser.parse_args()
 
@@ -862,7 +865,7 @@ def main() -> int:
         return 1
 
     env_voice = os.environ.get("TTS_VOICE", "").strip()
-    voice_name = (args.voice or env_voice or raw_episode.get("voice") or DEFAULT_VOICE_NAME).strip()
+    voice_name = (args.voice or env_voice or DEFAULT_VOICE_NAME).strip()
     env_atempo = os.environ.get("TTS_ATEMPO", "").strip()
     tts_atempo = float(
         args.atempo if args.atempo is not None else (env_atempo if env_atempo else DEFAULT_TTS_ATEMPO)
@@ -907,10 +910,12 @@ def main() -> int:
         print(f"[SYNC] Wrote fallback timeline: {timeline_path} ({total_frames} frames / {duration_sec:.2f}s)", flush=True)
         return 0
 
+    print(f"[TTS] Using voice={voice_name} | atempo={tts_atempo}", flush=True)
+
     if args.dry_run:
         print(
-            f"[SYNC] Dry-run mode (voice={voice_name}, atempo={tts_atempo:.2f}): "
-            f"generating silent preview vo.wav and synthesized sfx.wav (after {sfx_start_after_sec}s).",
+            f"[SYNC] Dry-run mode: generating silent preview vo.wav and synthesized sfx.wav "
+            f"(after {sfx_start_after_sec}s).",
             flush=True,
         )
         sample_rate = DEFAULT_SAMPLE_RATE
@@ -923,8 +928,7 @@ def main() -> int:
             print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
             return 1
         print(
-            f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL} "
-            f"(voice={voice_name}, atempo={tts_atempo:.2f})...",
+            f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL}...",
             flush=True,
         )
         wav_bytes, sample_rate = generate_tts_wav(

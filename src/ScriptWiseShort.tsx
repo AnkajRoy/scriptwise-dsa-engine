@@ -66,7 +66,8 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
     config: { damping: 16, stiffness: 160 },
   });
 
-  const arrayValues = activeStep.arrayValues ?? timeline.episode.array;
+  const arrayValues =
+    activeStep.array ?? activeStep.arrayValues ?? timeline.episode.array;
   const activeLines = activeStep.activeLines ?? [];
 
   return (
