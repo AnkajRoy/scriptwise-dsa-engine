@@ -120,6 +120,14 @@ def generate_tts_wav(script_text: str, api_key: str) -> tuple[bytes, int]:
                     continue
                 raise last_error
 
+            if resp.status_code == 429:
+                body_lower = resp.text.lower()
+                if "per day" in body_lower or "requestsperday" in body_lower or "free_tier_requests" in body_lower and "day" in body_lower:
+                    raise RuntimeError(
+                        f"Gemini TTS DAILY quota exhausted (HTTP 429 — retrying will not help until quota resets or billing is enabled): "
+                        f"{resp.text[:500]}"
+                    )
+
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < len(DEFAULT_RETRY_DELAYS):
                 retry_after = resp.headers.get("Retry-After")
                 delay = (
@@ -600,68 +608,37 @@ def assemble_chapter_steps_and_audio(
     return master, sample_rate, mapped, total_frames, ("dry-run" if dry_run else "gemini-tts")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Generate Rasalgethi TTS + synced timeline.json for one 16:9 long-form chapter."
-    )
-    parser.add_argument("--episode", required=True, help="Path to multi-chapter episode JSON")
-    parser.add_argument("--chapter-index", type=int, required=True, help="0-based chapter index")
-    parser.add_argument("--output-dir", default="public/longform", help="Output directory")
-    parser.add_argument("--dry-run", action="store_true", help="Skip Gemini API call and create preview WAVs")
-    args = parser.parse_args()
-
-    ep_path = Path(args.episode)
-    if not ep_path.exists():
-        print(f"ERROR: Episode file not found: {ep_path}", file=sys.stderr, flush=True)
-        return 1
-
-    episode = json.loads(ep_path.read_text(encoding="utf-8"))
+def generate_single_chapter(
+    episode: dict[str, Any],
+    chapter_index: int,
+    out_dir: Path,
+    api_key: str,
+    dry_run: bool,
+) -> dict[str, Any]:
     chapters = episode.get("chapters") or []
-    if not chapters:
-        print("ERROR: Episode JSON has no 'chapters' array.", file=sys.stderr, flush=True)
-        return 1
-    if not (0 <= args.chapter_index < len(chapters)):
-        print(
-            f"ERROR: chapter-index {args.chapter_index} out of range (0..{len(chapters) - 1}).",
-            file=sys.stderr,
-            flush=True,
-        )
-        return 1
-
-    chapter = chapters[args.chapter_index]
-    chapter_title = str(chapter.get("title") or f"Chapter {args.chapter_index + 1}")
-    chapter_id = str(chapter.get("id") or f"chapter_{args.chapter_index + 1}")
+    chapter = chapters[chapter_index]
+    chapter_title = str(chapter.get("title") or f"Chapter {chapter_index + 1}")
+    chapter_id = str(chapter.get("id") or f"chapter_{chapter_index + 1}")
     chapter_code = _normalize_code(chapter.get("code") or episode.get("code"))
-    steps = normalize_chapter_steps(chapter, args.chapter_index, len(chapters), episode)
+    steps = normalize_chapter_steps(chapter, chapter_index, len(chapters), episode)
 
     print(
         f"[LONGFORM-TTS] Using voice={LOCKED_VOICE_NAME} | lang={LOCKED_LANGUAGE} | "
         f"atempo={LOCKED_ATEMPO} | gaps=(step={STEP_BREATH_GAP_SEC:.2f}s, title_card={TITLE_CARD_GAP_SEC:.2f}s) | "
-        f"chapter={args.chapter_index + 1}/{len(chapters)} ({chapter_title})",
+        f"chapter={chapter_index + 1}/{len(chapters)} ({chapter_title})",
         flush=True,
     )
 
-    out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     vo_path = out_dir / "vo.wav"
     sfx_path = out_dir / "sfx.wav"
     timeline_path = out_dir / "timeline.json"
     meta_path = out_dir / "meta.json"
 
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not args.dry_run and not api_key:
-        print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
-        return 1
-
-    if not args.dry_run and args.chapter_index > 0:
-        stagger = args.chapter_index * 2.5
-        print(f"[LONGFORM-TTS] Staggering start by {stagger:.1f}s to avoid parallel RPM spikes.", flush=True)
-        time.sleep(stagger)
-
     vo_samples, sample_rate, mapped_steps, total_frames, mode = assemble_chapter_steps_and_audio(
         steps=steps,
         api_key=api_key,
-        dry_run=args.dry_run,
+        dry_run=dry_run,
         fps=FPS,
     )
     write_wav_samples(vo_path, vo_samples, sample_rate)
@@ -669,7 +646,7 @@ def main() -> int:
 
     pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
     # Keep first 3.5s of chapter 0 free of SFX; gentle transitions on later chapters.
-    guard_sec = 3.5 if args.chapter_index == 0 else 0.0
+    guard_sec = 3.5 if chapter_index == 0 else 0.0
     sfx_samples = synthesize_sfx(mapped_steps, len(vo_samples), sample_rate, guard_sec)
     write_wav_samples(sfx_path, sfx_samples, sample_rate)
 
@@ -688,10 +665,10 @@ def main() -> int:
             "subtitle": str(episode.get("subtitle") or ""),
         },
         "chapter": {
-            "index": args.chapter_index,
+            "index": chapter_index,
             "total": len(chapters),
             "id": chapter_id,
-            "label": f"CHAPTER {args.chapter_index + 1:02d} / {len(chapters):02d}",
+            "label": f"CHAPTER {chapter_index + 1:02d} / {len(chapters):02d}",
             "title": chapter_title,
             "subtitle": str(chapter.get("subtitle") or ""),
             "code": chapter_code,
@@ -711,8 +688,8 @@ def main() -> int:
     timeline_path.write_text(json.dumps(timeline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     meta = {
-        "chapterIndex": args.chapter_index,
-        "paddedIndex": f"{args.chapter_index:02d}",
+        "chapterIndex": chapter_index,
+        "paddedIndex": f"{chapter_index:02d}",
         "id": chapter_id,
         "title": chapter_title,
         "durationSec": round(total_frames / float(FPS), 4),
@@ -722,10 +699,78 @@ def main() -> int:
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print(
-        f"[LONGFORM-SYNC] Done chapter {args.chapter_index + 1}/{len(chapters)} ({mode}): "
+        f"[LONGFORM-SYNC] Done chapter {chapter_index + 1}/{len(chapters)} ({mode}): "
         f"{duration_sec:.2f}s | {total_frames} frames @ {FPS}fps | {len(pauses_sec)} pauses",
         flush=True,
     )
+    return meta
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate Rasalgethi TTS + synced timeline.json for 16:9 long-form chapter(s)."
+    )
+    parser.add_argument("--episode", required=True, help="Path to multi-chapter episode JSON")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--chapter-index", type=int, help="0-based chapter index")
+    group.add_argument(
+        "--all-chapters",
+        action="store_true",
+        help="Sequentially generate all chapters into <output-dir>/chapter_XX/",
+    )
+    parser.add_argument("--output-dir", default="public/longform", help="Output directory")
+    parser.add_argument("--dry-run", action="store_true", help="Skip Gemini API call and create preview WAVs")
+    args = parser.parse_args()
+
+    ep_path = Path(args.episode)
+    if not ep_path.exists():
+        print(f"ERROR: Episode file not found: {ep_path}", file=sys.stderr, flush=True)
+        return 1
+
+    episode = json.loads(ep_path.read_text(encoding="utf-8"))
+    chapters = episode.get("chapters") or []
+    if not chapters:
+        print("ERROR: Episode JSON has no 'chapters' array.", file=sys.stderr, flush=True)
+        return 1
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not args.dry_run and not api_key:
+        print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
+        return 1
+
+    out_root = Path(args.output_dir)
+    if args.all_chapters:
+        out_root.mkdir(parents=True, exist_ok=True)
+        manifest: list[dict[str, Any]] = []
+        for idx in range(len(chapters)):
+            if not args.dry_run and idx > 0 and STEP_API_DELAY_SEC > 0:
+                print(
+                    f"[LONGFORM-TTS] Cooling down {STEP_API_DELAY_SEC:.1f}s before chapter {idx + 1}/{len(chapters)}...",
+                    flush=True,
+                )
+                time.sleep(STEP_API_DELAY_SEC)
+            chapter_dir = out_root / f"chapter_{idx:02d}"
+            meta = generate_single_chapter(episode, idx, chapter_dir, api_key, args.dry_run)
+            manifest.append(meta)
+        (out_root / "manifest.json").write_text(
+            json.dumps({"chapters": manifest, "totalChapters": len(manifest)}, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(
+            f"[LONGFORM-TTS] Sequential prepare-tts finished for all {len(manifest)} chapter(s) -> {out_root}",
+            flush=True,
+        )
+        return 0
+
+    if not (0 <= args.chapter_index < len(chapters)):
+        print(
+            f"ERROR: chapter-index {args.chapter_index} out of range (0..{len(chapters) - 1}).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    generate_single_chapter(episode, args.chapter_index, out_root, api_key, args.dry_run)
     return 0
 
 

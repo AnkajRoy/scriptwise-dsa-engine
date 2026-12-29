@@ -91,8 +91,61 @@ jobs:
           path: ${{ steps.episode.outputs.episode_path }}
           retention-days: 7
 
-  render-chapters:
+  prepare-tts:
     needs: resolve
+    if: needs.resolve.outputs.found == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download episode JSON
+        uses: actions/download-artifact@v4
+        with:
+          name: longform-episode
+          path: longform_work
+
+      - name: Generate all chapter TTS sequentially (Rasalgethi, hi-IN, atempo=1.0)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          EP_FILE=$(find longform_work -maxdepth 1 -name '*.json' | head -n 1)
+          echo "Generating sequential TTS bundle for: $EP_FILE"
+          if [ -n "${GEMINI_API_KEY:-}" ]; then
+            python3 scripts/longform_tts_sync.py \
+              --episode "$EP_FILE" \
+              --all-chapters \
+              --output-dir longform_tts_bundle
+          else
+            echo "::warning::GEMINI_API_KEY not set; running dry-run preview for all chapters."
+            python3 scripts/longform_tts_sync.py \
+              --episode "$EP_FILE" \
+              --all-chapters \
+              --output-dir longform_tts_bundle \
+              --dry-run
+          fi
+          ls -la longform_tts_bundle
+
+      - name: Upload all TTS WAVs & timing manifests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: longform-tts
+          path: longform_tts_bundle
+          retention-days: 7
+
+  render-chapters:
+    needs: [resolve, prepare-tts]
     if: needs.resolve.outputs.found == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -110,12 +163,6 @@ jobs:
           node-version: "22"
           cache: "npm"
 
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
       - name: Install Node dependencies & Remotion browser
         run: |
           if [ -f package-lock.json ]; then
@@ -125,39 +172,22 @@ jobs:
           fi
           npx remotion browser ensure
 
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
-
-      - name: Download episode JSON
+      - name: Download prepared TTS & timeline artifact
         uses: actions/download-artifact@v4
         with:
-          name: longform-episode
-          path: longform_work
+          name: longform-tts
+          path: longform_tts_bundle
 
-      - name: Compute padded chapter index
+      - name: Compute padded chapter index & stage assets
         id: ch
-        run: echo "padded=$(printf '%02d' '${{ matrix.index }}')" >> "$GITHUB_OUTPUT"
-
-      - name: Generate chapter TTS (Rasalgethi, hi-IN, atempo=1.0) & synced timeline
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          EP_FILE=$(find longform_work -maxdepth 1 -name '*.json' | head -n 1)
-          PADDED="${{ steps.ch.outputs.padded }}"
-          if [ -n "${GEMINI_API_KEY:-}" ]; then
-            python3 scripts/longform_tts_sync.py \
-              --episode "$EP_FILE" \
-              --chapter-index "${{ matrix.index }}" \
-              --output-dir public/longform
-          else
-            echo "::warning::GEMINI_API_KEY not set; running dry-run preview for chapter $PADDED."
-            python3 scripts/longform_tts_sync.py \
-              --episode "$EP_FILE" \
-              --chapter-index "${{ matrix.index }}" \
-              --output-dir public/longform \
-              --dry-run
-          fi
-          cp public/longform/meta.json "public/longform/meta_${PADDED}.json"
+          set -euo pipefail
+          PADDED=$(printf '%02d' '${{ matrix.index }}')
+          echo "padded=${PADDED}" >> "$GITHUB_OUTPUT"
+          mkdir -p public/longform
+          cp -r "longform_tts_bundle/chapter_${PADDED}/." public/longform/
+          cp "public/longform/meta.json" "public/longform/meta_${PADDED}.json"
+          ls -la public/longform
 
       - name: Render 1920x1080 chapter ${{ steps.ch.outputs.padded }} with Remotion
         run: |
