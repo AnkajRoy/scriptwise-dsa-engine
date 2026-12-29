@@ -14,6 +14,8 @@ import math
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import time
 import wave
@@ -35,11 +37,17 @@ TTS_STYLE_PREFIX = (
     "Warm, confident, natural Indian male tech creator explaining to a friend, "
     "moderate brisk pace, clear Hinglish pronunciation, crisp energy:"
 )
+PAUSE_MARKER = "\n\n[long pause]\n\n"
+PAUSE_INSTRUCTION = (
+    "(Whenever you see [long pause], stay completely silent for about 1.2 seconds "
+    "— do NOT speak the words 'long pause' aloud.)"
+)
 DEFAULT_RETRY_DELAYS = (6, 15, 30, 45, 60, 90)
 STEP_BREATH_GAP_SEC = 0.35
 TITLE_CARD_GAP_SEC = 0.60
 FINAL_TAIL_PAD_SEC = 0.25
-STEP_API_DELAY_SEC = 1.5
+CHAPTER_API_DELAY_SEC = 2.0
+SPLIT_WINDOW_TOLERANCE = 0.35  # ±35% around expected word-count cumulative position
 
 
 def parse_sample_rate(mime_type: str, default: int = DEFAULT_SAMPLE_RATE) -> int:
@@ -63,12 +71,17 @@ def generate_tts_wav(script_text: str, api_key: str) -> tuple[bytes, int]:
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_TTS_MODEL}:generateContent"
     )
+    prompt_text = (
+        f"{TTS_STYLE_PREFIX}\n{PAUSE_INSTRUCTION}\n\n{script_text}"
+        if "[long pause]" in script_text
+        else f"{TTS_STYLE_PREFIX}\n\n{script_text}"
+    )
     payload = {
         "contents": [
             {
                 "parts": [
                     {
-                        "text": f"{TTS_STYLE_PREFIX}\n\n{script_text}",
+                        "text": prompt_text,
                     }
                 ]
             }
@@ -518,94 +531,277 @@ def build_dry_run_duration(steps: list[dict[str, Any]]) -> float:
     return round(max(8.0, total_words / 2.5 + len(steps) * 0.4), 2)
 
 
-def assemble_chapter_steps_and_audio(
-    steps: list[dict[str, Any]],
-    api_key: str | None,
-    dry_run: bool,
-    fps: int = FPS,
-) -> tuple[np.ndarray, int, list[dict[str, Any]], int, str]:
-    """Synthesize per-step Rasalgethi audio, gently trim dead silence, insert exact
-    0.60s gap after title cards and 0.35s breath gaps between visual steps, and emit
-    sample-exact step boundaries with zero audio/visual drift.
+_SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
+_SILENCE_END_RE = re.compile(
+    r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)\s*\|\s*silence_duration:\s*([0-9]+(?:\.[0-9]+)?)"
+)
+
+
+def detect_silences_ffmpeg(
+    wav_path: Path,
+    total_duration: float,
+    min_splits: int,
+) -> tuple[list[dict[str, float]], str]:
+    """Run ffmpeg silencedetect with adaptive thresholds to find inter-step pause gaps."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg is required on PATH for silencedetect chapter splitting.")
+
+    passes = [
+        ("-35dB", 0.45),
+        ("-35dB", 0.30),
+        ("-32dB", 0.25),
+        ("-28dB", 0.18),
+    ]
+    best_silences: list[dict[str, float]] = []
+    used_spec = f"noise={passes[0][0]}:d={passes[0][1]}"
+
+    for noise_db, min_dur in passes:
+        spec = f"noise={noise_db}:d={min_dur}"
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(wav_path),
+            "-af",
+            f"silencedetect={spec}",
+            "-f",
+            "null",
+            "-",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        stderr = proc.stderr or ""
+
+        silences: list[dict[str, float]] = []
+        current_start: float | None = None
+        for line in stderr.splitlines():
+            m_start = _SILENCE_START_RE.search(line)
+            if m_start:
+                current_start = float(m_start.group(1))
+                continue
+            m_end = _SILENCE_END_RE.search(line)
+            if m_end:
+                end_t = float(m_end.group(1))
+                dur_t = float(m_end.group(2))
+                start_t = current_start if current_start is not None else max(0.0, end_t - dur_t)
+                current_start = None
+                # Ignore dead leading or trailing silence at file edges.
+                if start_t <= 0.15 or end_t >= total_duration - 0.15:
+                    continue
+                mid_t = (start_t + end_t) / 2.0
+                silences.append(
+                    {
+                        "start": start_t,
+                        "end": end_t,
+                        "duration": dur_t,
+                        "mid": mid_t,
+                    }
+                )
+
+        if len(silences) >= len(best_silences):
+            best_silences = silences
+            used_spec = spec
+        if len(silences) >= min_splits:
+            return silences, spec
+
+    return best_silences, used_spec
+
+
+def select_split_points(
+    silences: list[dict[str, float]],
+    word_counts: list[int],
+    total_duration: float,
+    tolerance: float = SPLIT_WINDOW_TOLERANCE,
+) -> list[dict[str, Any]]:
+    """Select N-1 strictly increasing split points choosing the longest detected
+    ffmpeg silence gap inside ±35% of each step's expected word-count cumulative position.
+
+    Uses exact DP over (boundary_idx, silence_idx) so picking a long gap early never
+    starves later boundaries. Never uses blind proportional slicing when silences exist.
     """
-    sample_rate = DEFAULT_SAMPLE_RATE
-    chunks: list[np.ndarray] = []
-    step_spans: list[tuple[int, int]] = []
-    cursor_sample = 0
+    n_steps = len(word_counts)
+    n_splits = n_steps - 1
+    if n_splits <= 0:
+        return []
 
-    for i, step in enumerate(steps):
-        is_last = i == len(steps) - 1
-        text = (step.get("narration") or step.get("caption") or "").strip()
-        gap_sec = (
-            FINAL_TAIL_PAD_SEC
-            if is_last
-            else (TITLE_CARD_GAP_SEC if step.get("kind") == "title_card" else STEP_BREATH_GAP_SEC)
-        )
+    safe_counts = [max(1, int(w)) for w in word_counts]
+    total_words = float(sum(safe_counts))
+    targets: list[float] = []
+    windows: list[tuple[float, float]] = []
+    cum = 0.0
+    for b in range(n_splits):
+        cum += safe_counts[b]
+        t = (cum / total_words) * total_duration
+        targets.append(t)
+        lo = max(0.25, t * (1.0 - tolerance))
+        hi = min(total_duration - 0.25, t * (1.0 + tolerance))
+        windows.append((lo, hi))
 
-        if dry_run:
-            words = len(text.split())
-            raw_dur = max(2.2, words / 2.5)
-            raw_samples = np.zeros(int(round(raw_dur * sample_rate)), dtype=np.float32)
-            trimmed_samples = raw_samples
-            mode = "dry-run"
-        else:
-            if not api_key:
-                raise RuntimeError("GEMINI_API_KEY env var is required (or pass --dry-run).")
-            if i > 0 and STEP_API_DELAY_SEC > 0:
-                time.sleep(STEP_API_DELAY_SEC)
-            wav_bytes, sr = generate_tts_wav(text, api_key)
-            raw_samples, sr = wav_bytes_to_samples(wav_bytes)
-            if i == 0:
-                sample_rate = sr
+    m = len(silences)
+    # Score tuple: (in_window_count, total_silence_dur_rounded, -total_norm_dist)
+    # First try exact DP strictly inside each boundary's ±35% window.
+    window_cands: list[list[int]] = []
+    for lo, hi in windows:
+        cands = [i for i, s in enumerate(silences) if lo <= s["mid"] <= hi]
+        window_cands.append(cands)
+
+    def _dp_select(cand_lists: list[list[int]], require_all_in_window: bool) -> list[int | None] | None:
+        # dp[b][ci] = best score tuple ending at silence index sil_idx for boundary b
+        neg_inf = (-1, -1.0, -1e9)
+        dp: list[dict[int, tuple[tuple[int, float, float], int | None]]] = []
+        for b in range(n_splits):
+            layer: dict[int, tuple[tuple[int, float, float], int | None]] = {}
+            target = targets[b]
+            lo, hi = windows[b]
+            for s_idx in cand_lists[b]:
+                s = silences[s_idx]
+                in_win = 1 if (lo <= s["mid"] <= hi) else 0
+                if require_all_in_window and not in_win:
+                    continue
+                norm_dist = abs(s["mid"] - target) / max(1.0, target)
+                local_dur = s["duration"] if in_win else 0.0
+                if b == 0:
+                    layer[s_idx] = ((in_win, round(local_dur, 4), -norm_dist), None)
+                else:
+                    best_score = neg_inf
+                    best_prev: int | None = None
+                    for prev_idx, (prev_score, _) in dp[b - 1].items():
+                        if silences[prev_idx]["mid"] + 0.35 >= s["mid"]:
+                            continue
+                        cand_score = (
+                            prev_score[0] + in_win,
+                            round(prev_score[1] + local_dur, 4),
+                            prev_score[2] - norm_dist,
+                        )
+                        if cand_score > best_score:
+                            best_score = cand_score
+                            best_prev = prev_idx
+                    if best_prev is not None:
+                        layer[s_idx] = (best_score, best_prev)
+            if not layer:
+                return None
+            dp.append(layer)
+
+        # Backtrack best overall
+        last_idx = max(dp[-1], key=lambda k: dp[-1][k][0])
+        chosen: list[int | None] = [None] * n_splits
+        cur: int | None = last_idx
+        for b in range(n_splits - 1, -1, -1):
+            chosen[b] = cur
+            assert cur is not None
+            cur = dp[b][cur][1]
+        return chosen
+
+    chosen_indices: list[int | None] | None = None
+    if all(window_cands):
+        chosen_indices = _dp_select(window_cands, require_all_in_window=True)
+
+    # Relaxed DP if any boundary had no silence inside ±35% (maximizes in-window count first!)
+    if chosen_indices is None and m >= n_splits:
+        all_idxs = list(range(m))
+        chosen_indices = _dp_select([all_idxs for _ in range(n_splits)], require_all_in_window=False)
+
+    results: list[dict[str, Any]] = []
+    used_set: set[int] = set()
+    prev_mid = 0.0
+    for b in range(n_splits):
+        target = targets[b]
+        lo, hi = windows[b]
+        s_idx = chosen_indices[b] if chosen_indices is not None else None
+        if s_idx is not None:
+            s = silences[s_idx]
+            used_set.add(s_idx)
+            in_win = lo <= s["mid"] <= hi
+            if in_win and s["duration"] >= 0.65:
+                conf = "HIGH"
+            elif in_win and s["duration"] >= 0.35:
+                conf = "MEDIUM"
+            elif in_win:
+                conf = "LOW (short gap)"
             else:
-                raw_samples = resample_if_needed(raw_samples, sr, sample_rate)
-            trimmed_samples = trim_dead_silence(raw_samples, sample_rate)
-            mode = "gemini-tts"
+                conf = "LOW (nearest silence)"
+            dev_pct = ((s["mid"] - target) / max(0.1, target)) * 100.0
+            results.append(
+                {
+                    "splitSec": round(s["mid"], 4),
+                    "expectedSec": round(target, 4),
+                    "windowLo": round(lo, 4),
+                    "windowHi": round(hi, 4),
+                    "silenceDurSec": round(s["duration"], 4),
+                    "deviationPct": round(dev_pct, 1),
+                    "inWindow": in_win,
+                    "confidence": conf,
+                }
+            )
+            prev_mid = s["mid"]
+        else:
+            # Rare fallback: pick nearest unused silence strictly after prev_mid, else target.
+            avail = [
+                (i, s)
+                for i, s in enumerate(silences)
+                if i not in used_set and s["mid"] > prev_mid + 0.35
+            ]
+            if avail:
+                best_i, best_s = min(avail, key=lambda pair: abs(pair[1]["mid"] - target))
+                used_set.add(best_i)
+                dev_pct = ((best_s["mid"] - target) / max(0.1, target)) * 100.0
+                results.append(
+                    {
+                        "splitSec": round(best_s["mid"], 4),
+                        "expectedSec": round(target, 4),
+                        "windowLo": round(lo, 4),
+                        "windowHi": round(hi, 4),
+                        "silenceDurSec": round(best_s["duration"], 4),
+                        "deviationPct": round(dev_pct, 1),
+                        "inWindow": lo <= best_s["mid"] <= hi,
+                        "confidence": "LOW (nearest silence)",
+                    }
+                )
+                prev_mid = best_s["mid"]
+            else:
+                est = max(prev_mid + 0.5, min(total_duration - 0.5 * (n_splits - b), target))
+                results.append(
+                    {
+                        "splitSec": round(est, 4),
+                        "expectedSec": round(target, 4),
+                        "windowLo": round(lo, 4),
+                        "windowHi": round(hi, 4),
+                        "silenceDurSec": 0.0,
+                        "deviationPct": round(((est - target) / max(0.1, target)) * 100.0, 1),
+                        "inWindow": True,
+                        "confidence": "FALLBACK (no silence detected)",
+                    }
+                )
+                prev_mid = est
 
-        raw_sec = len(raw_samples) / float(sample_rate)
-        trimmed_sec = len(trimmed_samples) / float(sample_rate)
-        gap_samples = np.zeros(int(round(gap_sec * sample_rate)), dtype=np.float32)
+    return results
 
-        step_start = cursor_sample
-        chunks.append(trimmed_samples)
-        cursor_sample += len(trimmed_samples)
-        chunks.append(gap_samples)
-        cursor_sample += len(gap_samples)
-        step_end = cursor_sample
-        step_spans.append((step_start, step_end))
 
-        print(
-            f"[LONGFORM-TTS]   step {i + 1}/{len(steps)} ({step['kind']}): "
-            f"raw={raw_sec:.2f}s -> trimmed={trimmed_sec:.2f}s + gap={gap_sec:.2f}s",
-            flush=True,
-        )
-
-    master = np.concatenate(chunks) if chunks else np.zeros(sample_rate, dtype=np.float32)
-    duration_sec = len(master) / float(sample_rate)
-    total_frames = max(len(steps), int(round(duration_sec * fps)))
-
-    frame_bounds = [0]
-    for i in range(len(step_spans) - 1):
-        end_sec = step_spans[i][1] / float(sample_rate)
-        f = int(round(end_sec * fps))
-        remaining = len(step_spans) - 1 - i
-        f = max(frame_bounds[-1] + 1, min(total_frames - remaining, f))
-        frame_bounds.append(f)
-    frame_bounds.append(total_frames)
-
-    mapped: list[dict[str, Any]] = []
+def _build_dry_run_chapter_samples(
+    steps: list[dict[str, Any]],
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> np.ndarray:
+    """Synthesize distinct tone bursts separated by 1.1s silence gaps so dry-run tests
+    exercise the exact ffmpeg silencedetect splitting code path end-to-end.
+    """
+    chunks: list[np.ndarray] = []
     for i, step in enumerate(steps):
-        sf = frame_bounds[i]
-        ef = frame_bounds[i + 1]
-        entry = dict(step)
-        entry["startFrame"] = sf
-        entry["endFrame"] = ef
-        entry["durationInFrames"] = ef - sf
-        entry["startSec"] = round(sf / float(fps), 4)
-        entry["endSec"] = round(ef / float(fps), 4)
-        mapped.append(entry)
-
-    return master, sample_rate, mapped, total_frames, ("dry-run" if dry_run else "gemini-tts")
+        text = (step.get("narration") or step.get("caption") or "").strip()
+        words = max(4, len(text.split()))
+        speech_dur = max(1.8, words / 2.5)
+        n = int(round(speech_dur * sample_rate))
+        t = np.linspace(0.0, speech_dur, n, endpoint=False)
+        # Gentle speech-like tone burst (220Hz harmonic) so ffmpeg silencedetect sees speech vs silence.
+        tone = (0.20 * np.sin(2.0 * np.pi * (210.0 + i * 18.0) * t)).astype(np.float32)
+        fade = min(int(0.05 * sample_rate), n // 4)
+        if fade > 1:
+            tone[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            tone[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        chunks.append(tone)
+        if i < len(steps) - 1:
+            chunks.append(np.zeros(int(round(1.10 * sample_rate)), dtype=np.float32))
+    return np.concatenate(chunks) if chunks else np.zeros(sample_rate, dtype=np.float32)
 
 
 def generate_single_chapter(
@@ -614,7 +810,14 @@ def generate_single_chapter(
     out_dir: Path,
     api_key: str,
     dry_run: bool,
-) -> dict[str, Any]:
+    force_tts: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Generate (or reuse cached) 1 full chapter WAV via a single Gemini TTS call,
+    split it into per-step WAVs using ffmpeg silencedetect within ±35% word-count windows,
+    trim dead edges, re-add exact 0.35s / 0.60s gaps, and emit synced artifacts.
+
+    Returns (chapter_meta, api_calls_made).
+    """
     chapters = episode.get("chapters") or []
     chapter = chapters[chapter_index]
     chapter_title = str(chapter.get("title") or f"Chapter {chapter_index + 1}")
@@ -624,25 +827,170 @@ def generate_single_chapter(
 
     print(
         f"[LONGFORM-TTS] Using voice={LOCKED_VOICE_NAME} | lang={LOCKED_LANGUAGE} | "
-        f"atempo={LOCKED_ATEMPO} | gaps=(step={STEP_BREATH_GAP_SEC:.2f}s, title_card={TITLE_CARD_GAP_SEC:.2f}s) | "
+        f"atempo={LOCKED_ATEMPO} | mode=1-call-per-chapter | "
+        f"gaps=(step={STEP_BREATH_GAP_SEC:.2f}s, title_card={TITLE_CARD_GAP_SEC:.2f}s) | "
         f"chapter={chapter_index + 1}/{len(chapters)} ({chapter_title})",
         flush=True,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    steps_dir = out_dir / "steps"
+    steps_dir.mkdir(parents=True, exist_ok=True)
+    full_raw_path = out_dir / "full_raw.wav"
     vo_path = out_dir / "vo.wav"
     sfx_path = out_dir / "sfx.wav"
     timeline_path = out_dir / "timeline.json"
     meta_path = out_dir / "meta.json"
 
-    vo_samples, sample_rate, mapped_steps, total_frames, mode = assemble_chapter_steps_and_audio(
-        steps=steps,
-        api_key=api_key,
-        dry_run=dry_run,
-        fps=FPS,
+    step_texts = [
+        (s.get("narration") or s.get("caption") or "").strip() for s in steps
+    ]
+    word_counts = [max(1, len(t.split())) for t in step_texts]
+    combined_script = PAUSE_MARKER.join(t for t in step_texts if t)
+
+    api_calls_made = 0
+    if dry_run:
+        sample_rate = DEFAULT_SAMPLE_RATE
+        full_samples = _build_dry_run_chapter_samples(steps, sample_rate)
+        write_wav_samples(full_raw_path, full_samples, sample_rate)
+        mode = "dry-run"
+        cache_status = "dry-run"
+    elif full_raw_path.exists() and full_raw_path.stat().st_size > 1024 and not force_tts:
+        full_samples, sample_rate = load_wav_samples(full_raw_path)
+        mode = "gemini-tts"
+        cache_status = "cached"
+        print(
+            f"[LONGFORM-TTS]   REUSED cached full_raw.wav ({len(full_samples) / float(sample_rate):.2f}s) "
+            "— 0 Gemini API calls used!",
+            flush=True,
+        )
+    else:
+        wav_bytes, _ = generate_tts_wav(combined_script, api_key)
+        api_calls_made = 1
+        full_raw_path.write_bytes(wav_bytes)
+        full_samples, sample_rate = load_wav_samples(full_raw_path)
+        mode = "gemini-tts"
+        cache_status = "fresh"
+        print(
+            f"[LONGFORM-TTS]   Saved full_raw.wav ({len(full_samples) / float(sample_rate):.2f}s, "
+            f"{sample_rate} Hz) using 1 Gemini TTS call.",
+            flush=True,
+        )
+
+    full_duration_sec = len(full_samples) / float(sample_rate)
+    silences, used_filter = detect_silences_ffmpeg(
+        full_raw_path, full_duration_sec, max(0, len(steps) - 1)
     )
+    splits = select_split_points(silences, word_counts, full_duration_sec, SPLIT_WINDOW_TOLERANCE)
+    print(
+        f"[LONGFORM-SPLIT] ffmpeg silencedetect ({used_filter}): found {len(silences)} internal silence(s), "
+        f"needed {max(0, len(steps) - 1)} split(s).",
+        flush=True,
+    )
+
+    # Convert split midpoints to sample boundaries.
+    cut_samples = [0]
+    for sp in splits:
+        s_idx = int(round(sp["splitSec"] * sample_rate))
+        s_idx = max(cut_samples[-1] + 1, min(len(full_samples) - 1, s_idx))
+        cut_samples.append(s_idx)
+    cut_samples.append(len(full_samples))
+
+    chunks: list[np.ndarray] = []
+    step_spans: list[tuple[int, int]] = []
+    cursor_sample = 0
+    split_diagnostics: list[dict[str, Any]] = []
+
+    for i, step in enumerate(steps):
+        is_last = i == len(steps) - 1
+        raw_slice = full_samples[cut_samples[i] : cut_samples[i + 1]]
+        raw_slice_sec = len(raw_slice) / float(sample_rate)
+        trimmed_slice = trim_dead_silence(raw_slice, sample_rate)
+        trimmed_sec = len(trimmed_slice) / float(sample_rate)
+
+        step_wav_path = steps_dir / f"step_{i + 1:02d}.wav"
+        write_wav_samples(step_wav_path, trimmed_slice, sample_rate)
+
+        gap_sec = (
+            FINAL_TAIL_PAD_SEC
+            if is_last
+            else (TITLE_CARD_GAP_SEC if step.get("kind") == "title_card" else STEP_BREATH_GAP_SEC)
+        )
+        gap_samples = np.zeros(int(round(gap_sec * sample_rate)), dtype=np.float32)
+
+        step_start = cursor_sample
+        chunks.append(trimmed_slice)
+        cursor_sample += len(trimmed_slice)
+        chunks.append(gap_samples)
+        cursor_sample += len(gap_samples)
+        step_end = cursor_sample
+        step_spans.append((step_start, step_end))
+
+        if i < len(splits):
+            sp = splits[i]
+            diag = {
+                "step": i + 1,
+                "id": step["id"],
+                "kind": step["kind"],
+                "words": word_counts[i],
+                "rawSliceSec": round(raw_slice_sec, 3),
+                "trimmedSec": round(trimmed_sec, 3),
+                "gapAfterSec": gap_sec,
+                **sp,
+            }
+            print(
+                f"[LONGFORM-SPLIT]   step {i + 1}/{len(steps)} ({step['kind']}, {word_counts[i]}w): "
+                f"raw={raw_slice_sec:.2f}s -> trimmed={trimmed_sec:.2f}s + gap={gap_sec:.2f}s | "
+                f"split@{sp['splitSec']:.2f}s (exp={sp['expectedSec']:.2f}s, dev={sp['deviationPct']:+.1f}%, "
+                f"sil={sp['silenceDurSec']:.2f}s) | confidence={sp['confidence']}",
+                flush=True,
+            )
+        else:
+            diag = {
+                "step": i + 1,
+                "id": step["id"],
+                "kind": step["kind"],
+                "words": word_counts[i],
+                "rawSliceSec": round(raw_slice_sec, 3),
+                "trimmedSec": round(trimmed_sec, 3),
+                "gapAfterSec": gap_sec,
+                "confidence": "END",
+            }
+            print(
+                f"[LONGFORM-SPLIT]   step {i + 1}/{len(steps)} ({step['kind']}, {word_counts[i]}w): "
+                f"raw={raw_slice_sec:.2f}s -> trimmed={trimmed_sec:.2f}s + tail={gap_sec:.2f}s | END",
+                flush=True,
+            )
+        split_diagnostics.append(diag)
+
+    vo_samples = np.concatenate(chunks) if chunks else np.zeros(sample_rate, dtype=np.float32)
     write_wav_samples(vo_path, vo_samples, sample_rate)
     duration_sec = len(vo_samples) / float(sample_rate)
+    total_frames = max(len(steps), int(round(duration_sec * FPS)))
+
+    frame_bounds = [0]
+    for i in range(len(step_spans) - 1):
+        end_sec = step_spans[i][1] / float(sample_rate)
+        f = int(round(end_sec * FPS))
+        remaining = len(step_spans) - 1 - i
+        f = max(frame_bounds[-1] + 1, min(total_frames - remaining, f))
+        frame_bounds.append(f)
+    frame_bounds.append(total_frames)
+
+    mapped_steps: list[dict[str, Any]] = []
+    for i, step in enumerate(steps):
+        sf = frame_bounds[i]
+        ef = frame_bounds[i + 1]
+        entry = dict(step)
+        entry["startFrame"] = sf
+        entry["endFrame"] = ef
+        entry["durationInFrames"] = ef - sf
+        entry["startSec"] = round(sf / float(FPS), 4)
+        entry["endSec"] = round(ef / float(FPS), 4)
+        entry["splitConfidence"] = split_diagnostics[i]["confidence"]
+        entry["trimmedDurSec"] = split_diagnostics[i]["trimmedSec"]
+        entry["gapAfterSec"] = split_diagnostics[i]["gapAfterSec"]
+        mapped_steps.append(entry)
 
     pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
     # Keep first 3.5s of chapter 0 free of SFX; gentle transitions on later chapters.
@@ -681,8 +1029,12 @@ def generate_single_chapter(
             "language": LOCKED_LANGUAGE,
             "atempo": LOCKED_ATEMPO,
             "mode": mode,
+            "ttsStrategy": "1-call-per-chapter-silencedetect",
+            "cacheStatus": cache_status,
+            "silencedetectFilter": used_filter,
         },
         "pausesSec": pauses_sec,
+        "splitDiagnostics": split_diagnostics,
         "steps": mapped_steps,
     }
     timeline_path.write_text(json.dumps(timeline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -695,20 +1047,23 @@ def generate_single_chapter(
         "durationSec": round(total_frames / float(FPS), 4),
         "durationInFrames": total_frames,
         "fps": FPS,
+        "apiCallsUsed": api_calls_made,
+        "cacheStatus": cache_status,
+        "confidences": [d["confidence"] for d in split_diagnostics if d["confidence"] != "END"],
     }
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     print(
-        f"[LONGFORM-SYNC] Done chapter {chapter_index + 1}/{len(chapters)} ({mode}): "
-        f"{duration_sec:.2f}s | {total_frames} frames @ {FPS}fps | {len(pauses_sec)} pauses",
+        f"[LONGFORM-SYNC] Done chapter {chapter_index + 1}/{len(chapters)} ({mode}/{cache_status}, "
+        f"api_calls={api_calls_made}): {duration_sec:.2f}s | {total_frames} frames @ {FPS}fps",
         flush=True,
     )
-    return meta
+    return meta, api_calls_made
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate Rasalgethi TTS + synced timeline.json for 16:9 long-form chapter(s)."
+        description="Generate 1-call-per-chapter Rasalgethi TTS + silencedetect step split for 16:9 long-form."
     )
     parser.add_argument("--episode", required=True, help="Path to multi-chapter episode JSON")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -716,10 +1071,11 @@ def main() -> int:
     group.add_argument(
         "--all-chapters",
         action="store_true",
-        help="Sequentially generate all chapters into <output-dir>/chapter_XX/",
+        help="Sequentially generate all chapters (1 API call each) into <output-dir>/chapter_XX/",
     )
     parser.add_argument("--output-dir", default="public/longform", help="Output directory")
     parser.add_argument("--dry-run", action="store_true", help="Skip Gemini API call and create preview WAVs")
+    parser.add_argument("--force-tts", action="store_true", help="Ignore cached full_raw.wav files")
     args = parser.parse_args()
 
     ep_path = Path(args.episode)
@@ -735,29 +1091,57 @@ def main() -> int:
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not args.dry_run and not api_key:
-        print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
-        return 1
+        # Allow pure cache reuse without GEMINI_API_KEY if every chapter already has full_raw.wav.
+        out_root = Path(args.output_dir)
+        all_cached = (
+            all((out_root / f"chapter_{i:02d}" / "full_raw.wav").exists() for i in range(len(chapters)))
+            if args.all_chapters
+            else (out_root / "full_raw.wav").exists()
+        )
+        if not all_cached or args.force_tts:
+            print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
+            return 1
 
     out_root = Path(args.output_dir)
     if args.all_chapters:
         out_root.mkdir(parents=True, exist_ok=True)
         manifest: list[dict[str, Any]] = []
+        total_api_calls = 0
         for idx in range(len(chapters)):
-            if not args.dry_run and idx > 0 and STEP_API_DELAY_SEC > 0:
+            chapter_dir = out_root / f"chapter_{idx:02d}"
+            needs_call = args.dry_run or args.force_tts or not (chapter_dir / "full_raw.wav").exists()
+            if not args.dry_run and needs_call and total_api_calls > 0 and CHAPTER_API_DELAY_SEC > 0:
                 print(
-                    f"[LONGFORM-TTS] Cooling down {STEP_API_DELAY_SEC:.1f}s before chapter {idx + 1}/{len(chapters)}...",
+                    f"[LONGFORM-TTS] Cooling down {CHAPTER_API_DELAY_SEC:.1f}s before chapter {idx + 1}/{len(chapters)}...",
                     flush=True,
                 )
-                time.sleep(STEP_API_DELAY_SEC)
-            chapter_dir = out_root / f"chapter_{idx:02d}"
-            meta = generate_single_chapter(episode, idx, chapter_dir, api_key, args.dry_run)
+                time.sleep(CHAPTER_API_DELAY_SEC)
+            meta, calls = generate_single_chapter(
+                episode, idx, chapter_dir, api_key, args.dry_run, args.force_tts
+            )
+            total_api_calls += calls
             manifest.append(meta)
         (out_root / "manifest.json").write_text(
-            json.dumps({"chapters": manifest, "totalChapters": len(manifest)}, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(
+                {
+                    "episodeId": str(episode.get("id") or "longform_episode"),
+                    "totalChapters": len(manifest),
+                    "totalApiCalls": total_api_calls,
+                    "ttsStrategy": "1-call-per-chapter-silencedetect",
+                    "voice": LOCKED_VOICE_NAME,
+                    "language": LOCKED_LANGUAGE,
+                    "atempo": LOCKED_ATEMPO,
+                    "chapters": manifest,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n",
             encoding="utf-8",
         )
         print(
-            f"[LONGFORM-TTS] Sequential prepare-tts finished for all {len(manifest)} chapter(s) -> {out_root}",
+            f"[LONGFORM-TTS] Sequential prepare-tts finished for all {len(manifest)} chapter(s) "
+            f"(Total Gemini TTS API calls used: {total_api_calls}) -> {out_root}",
             flush=True,
         )
         return 0
@@ -770,7 +1154,7 @@ def main() -> int:
         )
         return 1
 
-    generate_single_chapter(episode, args.chapter_index, out_root, api_key, args.dry_run)
+    generate_single_chapter(episode, args.chapter_index, out_root, api_key, args.dry_run, args.force_tts)
     return 0
 
 

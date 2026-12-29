@@ -15,6 +15,10 @@ on:
           - review
           - auto
         default: review
+      tts_cache_run_id:
+        description: "Optional previous workflow run ID to restore cached longform-tts artifact from (saves daily TTS quota)."
+        required: false
+        default: ""
   schedule:
     - cron: "30 4 * * *"  # Daily poll of ScriptWise_Longform_Queue at 10:00 AM IST
 
@@ -96,6 +100,9 @@ jobs:
     if: needs.resolve.outputs.found == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -109,19 +116,81 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
+      - name: Ensure ffmpeg is installed (for silencedetect splitting)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+
       - name: Download episode JSON
         uses: actions/download-artifact@v4
         with:
           name: longform-episode
           path: longform_work
 
-      - name: Generate all chapter TTS sequentially (Rasalgethi, hi-IN, atempo=1.0)
+      - name: Restore cached longform-tts artifact if available (avoids wasting daily quota)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_RUN_ID: ${{ github.event.inputs.tts_cache_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p longform_tts_bundle
+          EP_FILE=$(find longform_work -maxdepth 1 -name '*.json' | head -n 1)
+          EP_ID=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('id',''))" "$EP_FILE")
+          echo "Checking reusable longform-tts cache for episodeId='$EP_ID'..."
+
+          try_restore_run() {
+            local run_id="$1"
+            local tmp_dir="tts_cache_tmp_${run_id}"
+            rm -rf "$tmp_dir"
+            mkdir -p "$tmp_dir"
+            if gh run download "$run_id" --repo "${{ github.repository }}" --name longform-tts --dir "$tmp_dir" >/dev/null 2>&1; then
+              if [ -f "$tmp_dir/manifest.json" ]; then
+                local cached_ep_id
+                cached_ep_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('episodeId',''))" "$tmp_dir/manifest.json")
+                if [ "$cached_ep_id" = "$EP_ID" ]; then
+                  cp -r "$tmp_dir"/. longform_tts_bundle/
+                  echo "Restored cached longform-tts artifact from run $run_id (episodeId=$cached_ep_id)."
+                  rm -rf "$tmp_dir"
+                  return 0
+                fi
+              elif [ -n "$(find "$tmp_dir" -name 'full_raw.wav' -print -quit)" ] && [ "$run_id" = "${CACHE_RUN_ID:-}" ]; then
+                cp -r "$tmp_dir"/. longform_tts_bundle/
+                echo "Restored partial cached longform-tts artifact from explicit run $run_id."
+                rm -rf "$tmp_dir"
+                return 0
+              fi
+            fi
+            rm -rf "$tmp_dir"
+            return 1
+          }
+
+          if [ -n "${CACHE_RUN_ID:-}" ]; then
+            if try_restore_run "$CACHE_RUN_ID"; then
+              exit 0
+            fi
+            echo "::warning::Requested tts_cache_run_id=$CACHE_RUN_ID had no matching longform-tts artifact."
+          fi
+
+          # Auto-check the most recent workflow runs for a reusable longform-tts artifact of the same episodeId
+          RECENT_RUNS=$(gh run list --repo "${{ github.repository }}" --workflow scriptwise_longform.yml --limit 10 --json databaseId --jq '.[].databaseId' || true)
+          for rid in $RECENT_RUNS; do
+            if [ "$rid" = "${{ github.run_id }}" ]; then
+              continue
+            fi
+            if try_restore_run "$rid"; then
+              exit 0
+            fi
+          done
+          echo "No matching cached longform-tts artifact found; will call Gemini TTS (1 call per chapter)."
+
+      - name: Generate 1-call-per-chapter TTS & split via ffmpeg silencedetect
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
           EP_FILE=$(find longform_work -maxdepth 1 -name '*.json' | head -n 1)
-          echo "Generating sequential TTS bundle for: $EP_FILE"
+          echo "Preparing TTS bundle (1 API call per uncached chapter) for: $EP_FILE"
           if [ -n "${GEMINI_API_KEY:-}" ]; then
             python3 scripts/longform_tts_sync.py \
               --episode "$EP_FILE" \
@@ -137,12 +206,13 @@ jobs:
           fi
           ls -la longform_tts_bundle
 
-      - name: Upload all TTS WAVs & timing manifests artifact
+      - name: Upload reusable TTS WAVs & timing manifests artifact (30-day cache)
+        if: always() && hashFiles('longform_tts_bundle/chapter_*/full_raw.wav') != ''
         uses: actions/upload-artifact@v4
         with:
           name: longform-tts
           path: longform_tts_bundle
-          retention-days: 7
+          retention-days: 30
 
   render-chapters:
     needs: [resolve, prepare-tts]
