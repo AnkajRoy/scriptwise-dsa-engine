@@ -23,12 +23,17 @@ export interface PointerSpec {
 
 export interface ComplexityBar {
   label: string;
-  notation: string;
-  operations: number;
-  displayOps: string;
-  ratio: number; // 0..1 visual max length
-  color: string;
+  notation?: string;
+  operations?: number;
+  displayOps?: string;
+  ratio?: number; // 0..1 visual max length
+  color?: string;
   badge?: string;
+  // Alternate fields sent by day11–day30 episode JSONs
+  value?: string;
+  detail?: string;
+  pct?: number; // 0..100 visual max length
+  tone?: 'red' | 'yellow' | 'green' | (string & {});
 }
 
 export interface ComplexityConfig {

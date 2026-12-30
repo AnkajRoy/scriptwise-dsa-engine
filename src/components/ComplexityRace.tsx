@@ -86,7 +86,7 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
       )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
-        {config.bars.map((bar, idx) => {
+        {(config.bars ?? []).map((bar, idx) => {
           const raceProgress = spring({
             frame: Math.max(0, stepFrame - idx * 6),
             fps,
@@ -97,20 +97,53 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
             },
           });
 
-          const widthPct = Math.max(4, Math.min(100, bar.ratio * 100 * raceProgress));
-          const liveOps = Math.round(bar.operations * Math.min(1, raceProgress));
+          const rawRatio =
+            bar.ratio ?? (typeof bar.pct === 'number' ? bar.pct / 100 : 0.15);
+          const ratio = Number.isFinite(rawRatio)
+            ? Math.max(0, Math.min(1, rawRatio))
+            : 0.15;
+          const color =
+            bar.color ??
+            (bar.tone === 'red'
+              ? '#F87171'
+              : bar.tone === 'yellow'
+                ? '#FACC15'
+                : '#34D399');
+          const notation = bar.notation ?? bar.value ?? '';
+          const displayOps = bar.displayOps ?? bar.detail ?? '';
+          const badge = bar.badge ?? (bar.tone === 'red' ? 'SLOW' : 'FAST');
+
+          const isGreenOptimal =
+            bar.tone === 'green' || color.toUpperCase() === '#34D399';
+          const minWidthPct = isGreenOptimal ? 10 : 6;
+          const targetPct = Math.max(minWidthPct, Math.min(100, ratio * 100));
+          const widthPct = Math.max(
+            minWidthPct,
+            Math.min(100, targetPct * raceProgress)
+          );
+
+          const hasNumericOps =
+            typeof bar.operations === 'number' && Number.isFinite(bar.operations);
+          const liveOps = hasNumericOps
+            ? Math.round(bar.operations! * Math.min(1, raceProgress))
+            : null;
+          const opsLabel =
+            raceProgress >= 0.96 || liveOps === null
+              ? displayOps
+              : `${liveOps.toLocaleString()} ops`;
 
           return (
-            <div key={`${bar.label}-${bar.notation}`}>
+            <div key={`${bar.label}-${notation}-${idx}`}>
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'baseline',
                   justifyContent: 'space-between',
+                  gap: 12,
                   marginBottom: 12,
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 14, minWidth: 0 }}>
                   <span
                     style={{
                       fontFamily: "'Inter', sans-serif",
@@ -121,33 +154,37 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
                   >
                     {bar.label}
                   </span>
+                  {notation && (
+                    <span
+                      style={{
+                        fontFamily: "'JetBrains Mono', monospace",
+                        fontSize: 22,
+                        fontWeight: 700,
+                        color,
+                        padding: '4px 12px',
+                        borderRadius: 10,
+                        backgroundColor: `${color}20`,
+                        border: `1.5px solid ${color}70`,
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {notation}
+                    </span>
+                  )}
+                </div>
+                {opsLabel && (
                   <span
                     style={{
                       fontFamily: "'JetBrains Mono', monospace",
-                      fontSize: 22,
+                      fontSize: 24,
                       fontWeight: 700,
-                      color: bar.color,
-                      padding: '4px 12px',
-                      borderRadius: 10,
-                      backgroundColor: `${bar.color}20`,
-                      border: `1.5px solid ${bar.color}70`,
+                      color,
+                      whiteSpace: 'nowrap',
                     }}
                   >
-                    {bar.notation}
+                    {opsLabel}
                   </span>
-                </div>
-                <span
-                  style={{
-                    fontFamily: "'JetBrains Mono', monospace",
-                    fontSize: 24,
-                    fontWeight: 700,
-                    color: bar.color,
-                  }}
-                >
-                  {raceProgress >= 0.96
-                    ? bar.displayOps
-                    : `${liveOps.toLocaleString()} ops`}
-                </span>
+                )}
               </div>
 
               <div
@@ -166,15 +203,15 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
                     width: `${widthPct}%`,
                     height: '100%',
                     borderRadius: 12,
-                    background: `linear-gradient(90deg, ${bar.color}CC, ${bar.color})`,
-                    boxShadow: `0 0 26px ${bar.color}60`,
+                    background: `linear-gradient(90deg, ${color}CC, ${color})`,
+                    boxShadow: `0 0 26px ${color}60`,
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'flex-end',
                     paddingRight: 14,
                   }}
                 />
-                {bar.badge && raceProgress > 0.65 && (
+                {badge && raceProgress > 0.65 && (
                   <span
                     style={{
                       position: 'absolute',
@@ -184,10 +221,10 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
                       fontFamily: "'JetBrains Mono', monospace",
                       fontSize: 18,
                       fontWeight: 700,
-                      color: bar.ratio > 0.55 ? '#0B0F1A' : bar.color,
+                      color: targetPct > 55 ? '#0B0F1A' : color,
                     }}
                   >
-                    {bar.badge}
+                    {badge}
                   </span>
                 )}
               </div>
