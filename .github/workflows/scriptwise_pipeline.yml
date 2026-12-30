@@ -118,6 +118,11 @@ jobs:
 
           echo "No pending episode to process (not falling back to day01_two_pointers)."
 
+      - name: Validate episode JSON (strict pre-render gate)
+        if: steps.episode.outputs.found == 'true'
+        run: |
+          python3 scripts/validate_episode.py --episode "${{ steps.episode.outputs.episode_path }}"
+
       - name: Generate Hinglish TTS voiceover & synced timeline.json
         if: steps.episode.outputs.found == 'true'
         env:
