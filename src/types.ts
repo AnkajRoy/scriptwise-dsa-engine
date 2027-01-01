@@ -6,6 +6,7 @@ export type PointerPosition = 'top' | 'bottom';
 
 export type SceneKind =
   | 'hook'
+  | 'concept'
   | 'brute_force'
   | 'complexity_race'
   | 'optimal'
@@ -81,6 +82,17 @@ export interface TimelineStep {
   activeLines?: number[]; // 1-based line numbers
   complexity?: ComplexityConfig;
   bullets?: string[];
+  // Optional Stack visualization fields
+  stackItems?: (number | string)[];
+  stackValues?: (number | string)[];
+  stackAction?: 'push' | 'pop' | 'idle' | (string & {});
+  stackActionItem?: number | string;
+  stackLabel?: string;
+  // Optional Concept-Intro card fields
+  conceptText?: string;
+  conceptSubtitle?: string;
+  // Optional alignment diagnostics
+  splitConfidence?: string;
 }
 
 export interface SfxEvent {
@@ -96,6 +108,8 @@ export interface TimelineAudio {
   sampleRate: number;
   sfxStartAfterSec: number;
   mode: 'gemini-tts' | 'dry-run' | 'none';
+  alignmentMethod?: string;
+  totalDriftSec?: number;
 }
 
 export interface TimelineData {
@@ -112,7 +126,9 @@ export interface TimelineData {
     handle: string;
     title: string;
     subtitle: string;
-    target?: number;
+    target?: number | string;
+    targetLabel?: string;
+    arrayLabel?: string;
     array: (number | string)[];
     code: CodeConfig;
     outroRecipients: DmRecipient[];

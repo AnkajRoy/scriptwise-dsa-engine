@@ -91,13 +91,32 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
         <div
           style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '7px 14px',
+            borderRadius: 999,
+            backgroundColor: 'rgba(13, 17, 23, 0.72)',
+            border: `1.5px solid rgba(148, 163, 184, 0.28)`,
+            opacity: 0.82,
+            flexShrink: 0,
+            whiteSpace: 'nowrap',
             fontFamily: "'Inter', sans-serif",
-            fontSize: 22,
+            fontSize: 19,
             fontWeight: 700,
             color: COLORS.text,
           }}
         >
-          {handle}{' '}
+          <span
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: '50%',
+              background: 'linear-gradient(135deg, #38BDF8, #818CF8)',
+              flexShrink: 0,
+            }}
+          />
+          <span>{handle}</span>
           <span style={{ color: COLORS.brandIndigo }}>• {series}</span>
         </div>
       </div>

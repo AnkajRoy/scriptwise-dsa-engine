@@ -19,7 +19,7 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
   const cardIn = spring({
     frame: stepFrame,
     fps,
-    config: { damping: 16, stiffness: 140 },
+    config: { damping: 22, stiffness: 320 },
   });
 
   return (
@@ -31,8 +31,8 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
         backgroundColor: COLORS.surface,
         border: `1.5px solid ${COLORS.borderStrong}`,
         boxShadow: '0 24px 60px rgba(0, 0, 0, 0.45)',
-        transform: `translateY(${(1 - cardIn) * 24}px)`,
-        opacity: Math.min(1, cardIn + 0.15),
+        transform: `translateY(${(1 - cardIn) * 14}px)`,
+        opacity: 1,
       }}
     >
       <div
@@ -88,12 +88,12 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
         {(config.bars ?? []).map((bar, idx) => {
           const raceProgress = spring({
-            frame: Math.max(0, stepFrame - idx * 6),
+            frame: Math.max(0, stepFrame - idx * 3),
             fps,
             config: {
-              damping: 20,
-              stiffness: 75,
-              mass: 1.1,
+              damping: 22,
+              stiffness: 200,
+              mass: 0.9,
             },
           });
 
@@ -122,15 +122,13 @@ export const ComplexityRace: React.FC<ComplexityRaceProps> = ({
             Math.min(100, targetPct * raceProgress)
           );
 
-          const hasNumericOps =
-            typeof bar.operations === 'number' && Number.isFinite(bar.operations);
-          const liveOps = hasNumericOps
-            ? Math.round(bar.operations! * Math.min(1, raceProgress))
-            : null;
+          // Always show the exact displayOps string from the episode JSON
+          // so O(n^2) at n=100,000 never flashes an inaccurate live counter.
           const opsLabel =
-            raceProgress >= 0.96 || liveOps === null
-              ? displayOps
-              : `${liveOps.toLocaleString()} ops`;
+            displayOps ||
+            (typeof bar.operations === 'number' && Number.isFinite(bar.operations)
+              ? `${bar.operations.toLocaleString()} ops`
+              : '');
 
           return (
             <div key={`${bar.label}-${notation}-${idx}`}>

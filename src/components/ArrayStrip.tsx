@@ -35,7 +35,7 @@ export const ArrayStrip: React.FC<ArrayStripProps> = ({
   containerWidth = SAFE_ZONE.CONTENT_WIDTH,
   expressionBadge,
   expressionTone = 'neutral',
-  title = 'SORTED ARRAY',
+  title = 'INPUT ARRAY',
 }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
@@ -57,7 +57,7 @@ export const ArrayStrip: React.FC<ArrayStripProps> = ({
   const badgePop = spring({
     frame: stepFrame,
     fps,
-    config: { damping: 14, stiffness: 170 },
+    config: { damping: 22, stiffness: 320 },
   });
 
   return (
@@ -138,26 +138,24 @@ export const ArrayStrip: React.FC<ArrayStripProps> = ({
         {values.map((val, idx) => {
           const state: CellState = cellStates[String(idx)] ?? 'default';
           const palette = CELL_STYLE_MAP[state] ?? CELL_STYLE_MAP.default;
-          const mountScale = spring({
-            frame: Math.max(0, frame - idx * 2),
-            fps,
-            config: { damping: 14, stiffness: 180 },
-          });
+          // Immediate full visibility at frame 0 so thumbnails never drop cells.
+          const mountScale = 1;
+          void frame;
           const stateBounce =
             state !== 'default' && state !== 'dim'
               ? spring({
                   frame: stepFrame,
                   fps,
-                  config: { damping: 12, stiffness: 200 },
+                  config: { damping: 20, stiffness: 300 },
                 })
               : 1;
           const activeScale =
             state === 'green'
-              ? 1 + 0.08 * Math.sin(Math.min(1, stateBounce) * Math.PI * 0.5)
+              ? 1 + 0.06 * Math.sin(Math.min(1, stateBounce) * Math.PI * 0.5)
               : state === 'yellow' || state === 'blue' || state === 'purple' || state === 'orange'
-                ? 1 + 0.05 * Math.min(1, stateBounce)
+                ? 1 + 0.04 * Math.min(1, stateBounce)
                 : state === 'red'
-                  ? 1 - 0.04 * Math.min(1, stateBounce)
+                  ? 1 - 0.03 * Math.min(1, stateBounce)
                   : 1;
 
           return (

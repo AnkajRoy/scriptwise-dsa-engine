@@ -11,3 +11,5 @@ export type { ScriptWiseOutroProps } from './ScriptWiseOutro';
 export { SafeZoneFrame } from './SafeZoneFrame';
 export { HeaderBar } from './HeaderBar';
 export { CaptionBar } from './CaptionBar';
+export { StackView } from './StackView';
+export type { StackViewProps } from './StackView';

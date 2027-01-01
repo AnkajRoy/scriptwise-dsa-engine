@@ -17,8 +17,9 @@ import {
   HeaderBar,
   SafeZoneFrame,
   ScriptWiseOutro,
+  StackView,
 } from './components';
-import { COLORS, DEFAULT_DM_RECIPIENTS } from './constants';
+import { COLORS, DEFAULT_DM_RECIPIENTS, SAFE_ZONE } from './constants';
 import type { TimelineData, TimelineStep } from './types';
 
 loadInter('normal', {
@@ -46,6 +47,28 @@ function findActiveStep(steps: TimelineStep[], frame: number): TimelineStep {
   return steps[steps.length - 1];
 }
 
+function buildArrayTitle(
+  episode: TimelineData['episode'],
+  arrayValues: (number | string)[],
+  isSummary = false
+): string {
+  const hasStrings = arrayValues.some((v) => typeof v === 'string');
+  const baseLabel =
+    episode.arrayLabel?.trim() ||
+    (isSummary ? 'RESULT' : hasStrings ? 'INPUT STRING' : 'INPUT ARRAY');
+  const hasTarget =
+    episode.target !== undefined &&
+    episode.target !== null &&
+    String(episode.target).trim() !== '';
+  if (!hasTarget) {
+    return baseLabel;
+  }
+  const targetLabel = episode.targetLabel?.trim() || 'TARGET';
+  return isSummary
+    ? `${targetLabel} = ${episode.target}`
+    : `${baseLabel} • ${targetLabel} = ${episode.target}`;
+}
+
 export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
   timeline,
   showSafeZones = false,
@@ -60,15 +83,31 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
 
   const stepFrame = Math.max(0, frame - activeStep.startFrame);
   const progress = Math.min(1, frame / Math.max(1, durationInFrames - 1));
+  // Snappy 150-220ms slide with immediate full opacity (zero ghosting between scenes)
   const titleIn = spring({
     frame: stepFrame,
     fps,
-    config: { damping: 16, stiffness: 160 },
+    config: { damping: 22, stiffness: 320 },
   });
 
   const arrayValues =
     activeStep.array ?? activeStep.arrayValues ?? timeline.episode.array;
   const activeLines = activeStep.activeLines ?? [];
+
+  const stackItems = activeStep.stackItems ?? activeStep.stackValues;
+  const showStack =
+    Array.isArray(stackItems) ||
+    Boolean(activeStep.stackAction && activeStep.stackAction !== 'idle');
+  const resolvedStackItems = Array.isArray(stackItems) ? stackItems : [];
+
+  const arrayTitle = buildArrayTitle(
+    timeline.episode,
+    arrayValues,
+    activeStep.scene === 'summary'
+  );
+  const hasSummaryBullets = Boolean(
+    activeStep.bullets && activeStep.bullets.length > 0
+  );
 
   return (
     <AbsoluteFill
@@ -97,7 +136,7 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
       )}
 
       <SafeZoneFrame showGuides={showSafeZones}>
-        {/* Top chrome */}
+        {/* Top chrome with fixed top-right brand watermark pill */}
         <HeaderBar
           dayLabel={timeline.episode.dayLabel}
           handle={timeline.episode.handle}
@@ -110,12 +149,14 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
         <div
           style={{
             flex: 1,
+            minHeight: 0,
             display: 'flex',
             flexDirection: 'column',
             justifyContent: 'center',
             alignItems: 'center',
-            gap: 28,
-            paddingBlock: 18,
+            gap: 24,
+            paddingBlock: 14,
+            overflow: 'hidden',
           }}
         >
           {/* Step Headline */}
@@ -124,8 +165,9 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
               style={{
                 width: '100%',
                 textAlign: 'center',
-                transform: `translateY(${(1 - titleIn) * 18}px)`,
-                opacity: Math.min(1, titleIn + 0.2),
+                transform: `translateY(${(1 - titleIn) * 10}px)`,
+                opacity: 1,
+                flexShrink: 0,
               }}
             >
               <div
@@ -140,10 +182,10 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
               >
                 {activeStep.title}
               </div>
-              {activeStep.scene === 'hook' && (
+              {activeStep.scene === 'hook' && timeline.episode.subtitle && (
                 <div
                   style={{
-                    marginTop: 14,
+                    marginTop: 12,
                     fontFamily: "'JetBrains Mono', monospace",
                     fontSize: 26,
                     fontWeight: 600,
@@ -154,6 +196,20 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
                 </div>
               )}
             </div>
+          )}
+
+          {/* Scene: Optional Concept-Intro Card */}
+          {activeStep.scene === 'concept' && (
+            <ConceptCard
+              text={activeStep.conceptText ?? activeStep.caption}
+              subtitle={activeStep.conceptSubtitle ?? activeStep.expressionBadge}
+              bullets={activeStep.bullets}
+              stackItems={showStack ? resolvedStackItems : undefined}
+              stackAction={activeStep.stackAction}
+              stackActionItem={activeStep.stackActionItem}
+              stackLabel={activeStep.stackLabel}
+              stepFrame={stepFrame}
+            />
           )}
 
           {/* Scene: Complexity Race */}
@@ -183,26 +239,53 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
             />
           )}
 
-          {/* Scene: Summary */}
+          {/* Scene: Summary (clean non-overlapping layout: hide array row when bullets exist) */}
           {activeStep.scene === 'summary' && (
-            <>
-              <ArrayStrip
-                values={arrayValues}
-                cellStates={activeStep.cellStates}
-                pointers={activeStep.pointers}
-                stepFrame={stepFrame}
-                expressionBadge={activeStep.expressionBadge}
-                expressionTone={activeStep.expressionTone}
-                title={
-                  timeline.episode.target !== undefined
-                    ? `TARGET SUM = ${timeline.episode.target}`
-                    : 'RESULT'
-                }
-              />
-              {activeStep.bullets && activeStep.bullets.length > 0 && (
-                <BulletCard bullets={activeStep.bullets} />
+            <div
+              style={{
+                width: '100%',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 26,
+                flexShrink: 0,
+              }}
+            >
+              {!hasSummaryBullets && (
+                <ArrayStrip
+                  values={arrayValues}
+                  cellStates={activeStep.cellStates}
+                  pointers={activeStep.pointers}
+                  stepFrame={stepFrame}
+                  expressionBadge={activeStep.expressionBadge}
+                  expressionTone={activeStep.expressionTone}
+                  title={arrayTitle}
+                />
               )}
-            </>
+
+              {hasSummaryBullets && activeStep.expressionBadge && (
+                <div
+                  style={{
+                    padding: '16px 32px',
+                    borderRadius: 18,
+                    backgroundColor: COLORS.greenBg,
+                    border: `2px solid ${COLORS.greenBorder}`,
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: 28,
+                    fontWeight: 800,
+                    color: '#A7F3D0',
+                    textAlign: 'center',
+                    boxShadow: '0 0 28px rgba(52, 211, 153, 0.25)',
+                  }}
+                >
+                  {activeStep.expressionBadge}
+                </div>
+              )}
+
+              {hasSummaryBullets && (
+                <BulletCard bullets={activeStep.bullets!} />
+              )}
+            </div>
           )}
 
           {/* Scene: Hook / Brute Force / Optimal dry-run */}
@@ -217,22 +300,55 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
                 stepFrame={stepFrame}
                 expressionBadge={activeStep.expressionBadge}
                 expressionTone={activeStep.expressionTone}
-                title={
-                  timeline.episode.target !== undefined
-                    ? `SORTED ARRAY • TARGET = ${timeline.episode.target}`
-                    : arrayValues.some((v) => typeof v === 'string')
-                      ? 'INPUT STRING'
-                      : 'SORTED ARRAY'
-                }
+                title={arrayTitle}
               />
 
-              {timeline.episode.code.lines.length > 0 && (
-                <CodeSync
-                  filename={timeline.episode.code.filename}
-                  lines={timeline.episode.code.lines}
-                  activeLines={activeLines}
+              {showStack && timeline.episode.code.lines.length > 0 ? (
+                <div
+                  style={{
+                    width: SAFE_ZONE.CONTENT_WIDTH,
+                    display: 'flex',
+                    flexDirection: 'row',
+                    alignItems: 'flex-start',
+                    justifyContent: 'space-between',
+                    gap: 22,
+                    flexShrink: 0,
+                  }}
+                >
+                  <StackView
+                    items={resolvedStackItems}
+                    action={activeStep.stackAction}
+                    actionItem={activeStep.stackActionItem}
+                    label={activeStep.stackLabel ?? 'STACK'}
+                    stepFrame={stepFrame}
+                    width={252}
+                  />
+                  <ScaledCodePane
+                    filename={timeline.episode.code.filename}
+                    lines={timeline.episode.code.lines}
+                    activeLines={activeLines}
+                    stepFrame={stepFrame}
+                    targetWidth={SAFE_ZONE.CONTENT_WIDTH - 252 - 22}
+                  />
+                </div>
+              ) : showStack ? (
+                <StackView
+                  items={resolvedStackItems}
+                  action={activeStep.stackAction}
+                  actionItem={activeStep.stackActionItem}
+                  label={activeStep.stackLabel ?? 'STACK'}
                   stepFrame={stepFrame}
+                  width={360}
                 />
+              ) : (
+                timeline.episode.code.lines.length > 0 && (
+                  <CodeSync
+                    filename={timeline.episode.code.filename}
+                    lines={timeline.episode.code.lines}
+                    activeLines={activeLines}
+                    stepFrame={stepFrame}
+                  />
+                )
               )}
             </>
           )}
@@ -249,17 +365,169 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
   );
 };
 
+const ScaledCodePane: React.FC<{
+  filename: string;
+  lines: string[];
+  activeLines: number[];
+  stepFrame: number;
+  targetWidth: number;
+}> = ({ filename, lines, activeLines, stepFrame, targetWidth }) => {
+  const maxLineLen = lines.reduce((mx, ln) => Math.max(mx, ln.length), 0);
+  const naturalWidth = Math.max(targetWidth, Math.ceil(maxLineLen * 15.2 + 120));
+  const scale = Math.min(1, targetWidth / naturalWidth);
+  return (
+    <div style={{ width: targetWidth, overflow: 'hidden', flexShrink: 0 }}>
+      <div
+        style={{
+          width: naturalWidth,
+          transform: scale < 1 ? `scale(${scale})` : undefined,
+          transformOrigin: 'top left',
+        }}
+      >
+        <CodeSync
+          filename={filename}
+          lines={lines}
+          activeLines={activeLines}
+          stepFrame={stepFrame}
+          containerWidth={naturalWidth}
+        />
+      </div>
+    </div>
+  );
+};
+
+const ConceptCard: React.FC<{
+  text: string;
+  subtitle?: string;
+  bullets?: string[];
+  stackItems?: (number | string)[];
+  stackAction?: string;
+  stackActionItem?: number | string;
+  stackLabel?: string;
+  stepFrame: number;
+}> = ({
+  text,
+  subtitle,
+  bullets,
+  stackItems,
+  stackAction,
+  stackActionItem,
+  stackLabel,
+  stepFrame,
+}) => {
+  const { fps } = useVideoConfig();
+  const cardIn = spring({
+    frame: stepFrame,
+    fps,
+    config: { damping: 22, stiffness: 320 },
+  });
+
+  return (
+    <div
+      style={{
+        width: '100%',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 24,
+        transform: `translateY(${(1 - cardIn) * 12}px)`,
+        opacity: 1,
+        flexShrink: 0,
+      }}
+    >
+      <div
+        style={{
+          width: '100%',
+          padding: '36px 34px',
+          borderRadius: 28,
+          background:
+            'linear-gradient(145deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.14))',
+          border: '2px solid rgba(56, 189, 248, 0.5)',
+          boxShadow: '0 24px 60px rgba(0, 0, 0, 0.48)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 18,
+          boxSizing: 'border-box',
+        }}
+      >
+        <div
+          style={{
+            alignSelf: 'flex-start',
+            padding: '7px 16px',
+            borderRadius: 999,
+            backgroundColor: 'rgba(56, 189, 248, 0.18)',
+            border: '1.5px solid rgba(56, 189, 248, 0.55)',
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 18,
+            fontWeight: 800,
+            color: COLORS.brandBlue,
+            letterSpacing: '0.08em',
+          }}
+        >
+          KEY CONCEPT
+        </div>
+
+        <div
+          style={{
+            fontFamily: "'Inter', sans-serif",
+            fontSize: 34,
+            fontWeight: 700,
+            color: COLORS.text,
+            lineHeight: 1.38,
+          }}
+        >
+          {text}
+        </div>
+
+        {subtitle && (
+          <div
+            style={{
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 22,
+              fontWeight: 600,
+              color: '#BAE6FD',
+              padding: '10px 16px',
+              borderRadius: 12,
+              backgroundColor: 'rgba(13, 17, 23, 0.65)',
+              border: `1px solid ${COLORS.borderStrong}`,
+              alignSelf: 'flex-start',
+            }}
+          >
+            {subtitle}
+          </div>
+        )}
+      </div>
+
+      {bullets && bullets.length > 0 && <BulletCard bullets={bullets} />}
+
+      {stackItems !== undefined && (
+        <StackView
+          items={stackItems}
+          action={stackAction}
+          actionItem={stackActionItem}
+          label={stackLabel ?? 'STACK'}
+          stepFrame={stepFrame}
+          width={340}
+          maxVisible={4}
+        />
+      )}
+    </div>
+  );
+};
+
 const BulletCard: React.FC<{ bullets: string[] }> = ({ bullets }) => (
   <div
     style={{
       width: '100%',
-      padding: '24px 28px',
+      padding: '26px 28px',
       borderRadius: 24,
       backgroundColor: COLORS.surface,
-      border: `1.5px solid ${COLORS.border}`,
+      border: `1.5px solid ${COLORS.borderStrong}`,
       display: 'flex',
       flexDirection: 'column',
-      gap: 14,
+      gap: 18,
+      boxSizing: 'border-box',
+      flexShrink: 0,
     }}
   >
     {bullets.map((item, idx) => (
@@ -267,11 +535,12 @@ const BulletCard: React.FC<{ bullets: string[] }> = ({ bullets }) => (
         key={idx}
         style={{
           display: 'flex',
-          alignItems: 'center',
+          alignItems: 'flex-start',
           gap: 14,
           fontFamily: "'Inter', sans-serif",
-          fontSize: 25,
+          fontSize: 26,
           fontWeight: 600,
+          lineHeight: 1.34,
           color: COLORS.text,
         }}
       >
@@ -279,8 +548,9 @@ const BulletCard: React.FC<{ bullets: string[] }> = ({ bullets }) => (
           style={{
             width: 12,
             height: 12,
+            marginTop: 11,
             borderRadius: '50%',
-            backgroundColor: idx === 0 ? COLORS.red : COLORS.green,
+            backgroundColor: idx === 0 ? COLORS.brandBlue : COLORS.green,
             flexShrink: 0,
           }}
         />

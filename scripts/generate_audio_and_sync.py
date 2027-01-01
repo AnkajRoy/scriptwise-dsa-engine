@@ -38,6 +38,54 @@ TTS_STYLE_PREFIX = (
     "moderate brisk pace, clear Hinglish pronunciation, crisp energy:"
 )
 DEFAULT_RETRY_DELAYS = (5, 15, 30, 60)
+PAUSE_MARKER = "\n\n...\n\n"
+SPLIT_WINDOW_TOLERANCE = 0.35
+MAX_DRIFT_SEC = 0.30
+
+
+def normalize_narration_for_tts(text: str) -> str:
+    """Sanitize math/Big-O notation and raw code symbols so Gemini TTS pronounces them cleanly."""
+    if not text:
+        return ""
+    s = str(text)
+    # Big-O notation replacements (longest/most specific first)
+    big_o_rules = [
+        (r"\bO\s*\(\s*n\s*(?:\^?\s*2|²)\s*\)", "O of n squared"),
+        (r"\bO\s*\(\s*n\s*(?:\^?\s*3|³)\s*\)", "O of n cubed"),
+        (r"\bO\s*\(\s*n\s*[\*×·x]?\s*log\s*n\s*\)", "O of n log n"),
+        (r"\bO\s*\(\s*log\s*n\s*\)", "O of log n"),
+        (r"\bO\s*\(\s*2\s*(?:\^?\s*n|ⁿ)\s*\)", "O of 2 to the power n"),
+        (r"\bO\s*\(\s*m\s*[\*×·x]\s*n\s*\)", "O of m times n"),
+        (r"\bO\s*\(\s*n\s*\+\s*m\s*\)", "O of n plus m"),
+        (r"\bO\s*\(\s*V\s*\+\s*E\s*\)", "O of V plus E"),
+        (r"\bO\s*\(\s*n\s*\)", "O of n"),
+        (r"\bO\s*\(\s*m\s*\)", "O of m"),
+        (r"\bO\s*\(\s*k\s*\)", "O of k"),
+        (r"\bO\s*\(\s*1\s*\)", "O of 1"),
+    ]
+    for pattern, repl in big_o_rules:
+        s = re.sub(pattern, repl, s, flags=re.IGNORECASE)
+
+    # Raw code / comparison symbols (multi-char first)
+    symbol_rules = [
+        ("->", " to "),
+        ("→", " to "),
+        ("==", " equals "),
+        ("!=", " not equal to "),
+        ("≠", " not equal to "),
+        ("<=", " less than or equal to "),
+        ("≤", " less than or equal to "),
+        (">=", " greater than or equal to "),
+        ("≥", " greater than or equal to "),
+        ("<", " less than "),
+        (">", " greater than "),
+    ]
+    for sym, spoken in symbol_rules:
+        s = s.replace(sym, spoken)
+
+    # Collapse horizontal whitespace while keeping paragraph breaks
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
 
 
 def apply_atempo(wav_path: Path, tempo: float) -> None:
@@ -345,6 +393,321 @@ def map_steps_to_timeline(
     return mapped_steps, total_frames
 
 
+_SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
+_SILENCE_END_RE = re.compile(
+    r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)\s*\|\s*silence_duration:\s*([0-9]+(?:\.[0-9]+)?)"
+)
+
+
+def detect_silences_ffmpeg(
+    wav_path: Path,
+    total_duration: float,
+    min_splits: int,
+) -> tuple[list[dict[str, float]], str]:
+    """Run ffmpeg silencedetect with adaptive thresholds to find real inter-step pauses."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not wav_path.exists():
+        return [], "unavailable"
+
+    passes = [
+        ("-35dB", 0.40),
+        ("-35dB", 0.25),
+        ("-32dB", 0.20),
+        ("-28dB", 0.14),
+    ]
+    best: list[dict[str, float]] = []
+    used_spec = f"noise={passes[0][0]}:d={passes[0][1]}"
+    for noise_db, min_dur in passes:
+        spec = f"noise={noise_db}:d={min_dur}"
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(wav_path),
+            "-af",
+            f"silencedetect={spec}",
+            "-f",
+            "null",
+            "-",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        stderr = proc.stderr or ""
+        silences: list[dict[str, float]] = []
+        cur_start: float | None = None
+        for line in stderr.splitlines():
+            ms = _SILENCE_START_RE.search(line)
+            if ms:
+                cur_start = float(ms.group(1))
+                continue
+            me = _SILENCE_END_RE.search(line)
+            if me:
+                end_t = float(me.group(1))
+                dur_t = float(me.group(2))
+                start_t = cur_start if cur_start is not None else max(0.0, end_t - dur_t)
+                cur_start = None
+                if start_t <= 0.12 or end_t >= total_duration - 0.12:
+                    continue
+                silences.append(
+                    {
+                        "start": start_t,
+                        "end": end_t,
+                        "duration": dur_t,
+                        "mid": (start_t + end_t) / 2.0,
+                    }
+                )
+        if len(silences) >= len(best):
+            best = silences
+            used_spec = spec
+        if len(silences) >= min_splits:
+            return silences, f"ffmpeg-silencedetect({spec})"
+    return best, f"ffmpeg-silencedetect({used_spec})"
+
+
+def select_split_points_dp(
+    silences: list[dict[str, float]],
+    weights: list[float],
+    total_duration: float,
+    tolerance: float = SPLIT_WINDOW_TOLERANCE,
+) -> list[dict[str, Any]]:
+    """Select N-1 strictly increasing silence midpoints using exact DP maximizing
+    in-window count, total silence duration, and closeness to expected anchors.
+    """
+    n_splits = len(weights) - 1
+    if n_splits <= 0:
+        return []
+    total_w = float(sum(max(0.1, w) for w in weights))
+    targets: list[float] = []
+    windows: list[tuple[float, float]] = []
+    cum = 0.0
+    for b in range(n_splits):
+        cum += max(0.1, weights[b])
+        t = (cum / total_w) * total_duration
+        targets.append(t)
+        windows.append((max(0.25, t * (1.0 - tolerance)), min(total_duration - 0.25, t * (1.0 + tolerance))))
+
+    window_cands = [
+        [i for i, s in enumerate(silences) if lo <= s["mid"] <= hi]
+        for lo, hi in windows
+    ]
+
+    def _dp(cand_lists: list[list[int]], require_in_win: bool) -> list[int | None] | None:
+        neg_inf = (-1, -1.0, -1e9)
+        dp: list[dict[int, tuple[tuple[int, float, float], int | None]]] = []
+        for b in range(n_splits):
+            layer: dict[int, tuple[tuple[int, float, float], int | None]] = {}
+            target = targets[b]
+            lo, hi = windows[b]
+            for s_idx in cand_lists[b]:
+                s = silences[s_idx]
+                in_win = 1 if (lo <= s["mid"] <= hi) else 0
+                if require_in_win and not in_win:
+                    continue
+                norm_dist = abs(s["mid"] - target) / max(1.0, target)
+                local_dur = s["duration"] if in_win else 0.0
+                if b == 0:
+                    layer[s_idx] = ((in_win, round(local_dur, 4), -norm_dist), None)
+                else:
+                    best_score = neg_inf
+                    best_prev: int | None = None
+                    for prev_idx, (prev_score, _) in dp[b - 1].items():
+                        if silences[prev_idx]["mid"] + 0.35 >= s["mid"]:
+                            continue
+                        cand_score = (
+                            prev_score[0] + in_win,
+                            round(prev_score[1] + local_dur, 4),
+                            prev_score[2] - norm_dist,
+                        )
+                        if cand_score > best_score:
+                            best_score = cand_score
+                            best_prev = prev_idx
+                    if best_prev is not None:
+                        layer[s_idx] = (best_score, best_prev)
+            if not layer:
+                return None
+            dp.append(layer)
+        last_idx = max(dp[-1], key=lambda k: dp[-1][k][0])
+        chosen: list[int | None] = [None] * n_splits
+        cur: int | None = last_idx
+        for b in range(n_splits - 1, -1, -1):
+            chosen[b] = cur
+            assert cur is not None
+            cur = dp[b][cur][1]
+        return chosen
+
+    chosen_idxs: list[int | None] | None = None
+    if all(window_cands):
+        chosen_idxs = _dp(window_cands, require_in_win=True)
+    if chosen_idxs is None and len(silences) >= n_splits:
+        all_idxs = list(range(len(silences)))
+        chosen_idxs = _dp([all_idxs for _ in range(n_splits)], require_in_win=False)
+
+    out: list[dict[str, Any]] = []
+    used: set[int] = set()
+    prev_mid = 0.0
+    for b in range(n_splits):
+        target = targets[b]
+        lo, hi = windows[b]
+        s_idx = chosen_idxs[b] if chosen_idxs is not None else None
+        if s_idx is not None:
+            s = silences[s_idx]
+            used.add(s_idx)
+            in_win = lo <= s["mid"] <= hi
+            conf = (
+                "HIGH"
+                if (in_win and s["duration"] >= 0.50)
+                else ("MEDIUM" if (in_win and s["duration"] >= 0.25) else "LOW")
+            )
+            out.append(
+                {
+                    "splitSec": s["mid"],
+                    "expectedSec": target,
+                    "silenceDurSec": s["duration"],
+                    "deviationSec": s["mid"] - target,
+                    "confidence": conf,
+                }
+            )
+            prev_mid = s["mid"]
+        else:
+            avail = [
+                (i, s)
+                for i, s in enumerate(silences)
+                if i not in used and s["mid"] > prev_mid + 0.35
+            ]
+            if avail:
+                bi, bs = min(avail, key=lambda pair: abs(pair[1]["mid"] - target))
+                used.add(bi)
+                out.append(
+                    {
+                        "splitSec": bs["mid"],
+                        "expectedSec": target,
+                        "silenceDurSec": bs["duration"],
+                        "deviationSec": bs["mid"] - target,
+                        "confidence": "LOW",
+                    }
+                )
+                prev_mid = bs["mid"]
+            else:
+                est = max(prev_mid + 0.4, min(total_duration - 0.4 * (n_splits - b), target))
+                out.append(
+                    {
+                        "splitSec": est,
+                        "expectedSec": target,
+                        "silenceDurSec": 0.0,
+                        "deviationSec": est - target,
+                        "confidence": "FALLBACK",
+                    }
+                )
+                prev_mid = est
+    return out
+
+
+def align_steps_to_audio(
+    steps: list[dict[str, Any]],
+    wav_path: Path,
+    duration_sec: float,
+    pauses_sec: list[float],
+    fps: int = FPS,
+) -> tuple[list[dict[str, Any]], int, str, float]:
+    """Align step boundaries against real silence gaps in the single generated WAV,
+    log each step's start/end timestamp, and assert total drift < 0.30s.
+    """
+    total_frames = max(len(steps), int(round(duration_sec * fps)))
+    # Anchor weights from normalized TTS spoken word counts (falls back to explicit weight if narration empty)
+    weights: list[float] = []
+    for step in steps:
+        spoken = normalize_narration_for_tts(str(step.get("narration") or step.get("caption") or ""))
+        wc = len(spoken.split())
+        if wc > 0:
+            weights.append(float(wc))
+        else:
+            weights.append(float(max(1.0, float(step.get("weight") or 4.0))))
+
+    silences, method = detect_silences_ffmpeg(wav_path, duration_sec, max(0, len(steps) - 1))
+    if not silences and pauses_sec:
+        silences = [
+            {"start": max(0.0, p - 0.12), "end": min(duration_sec, p + 0.12), "duration": 0.24, "mid": p}
+            for p in pauses_sec
+        ]
+        method = "rms-pause-dp"
+
+    if silences and len(steps) > 1:
+        splits = select_split_points_dp(silences, weights, duration_sec)
+        sec_bounds = [0.0] + [sp["splitSec"] for sp in splits] + [duration_sec]
+        confidences = [sp["confidence"] for sp in splits] + ["END"]
+        expected_secs = [sp["expectedSec"] for sp in splits] + [duration_sec]
+        sil_durs = [sp["silenceDurSec"] for sp in splits] + [0.0]
+    else:
+        mapped_steps, total_frames = map_steps_to_timeline(steps, duration_sec, pauses_sec, fps)
+        drift = abs(mapped_steps[-1]["endSec"] - duration_sec)
+        for s in mapped_steps:
+            s["splitConfidence"] = "FALLBACK"
+        return mapped_steps, total_frames, "proportional-fallback", drift
+
+    # Convert to gapless monotonically increasing integer frames ending at total_frames
+    frame_bounds: list[int] = [0]
+    for i in range(1, len(sec_bounds) - 1):
+        f = int(round(sec_bounds[i] * fps))
+        remaining = len(sec_bounds) - 1 - i
+        f = max(frame_bounds[-1] + 1, min(total_frames - remaining, f))
+        frame_bounds.append(f)
+    frame_bounds.append(total_frames)
+
+    mapped_steps: list[dict[str, Any]] = []
+    for i, step in enumerate(steps):
+        sf = frame_bounds[i]
+        ef = frame_bounds[i + 1]
+        entry = dict(step)
+        entry["weight"] = round(weights[i], 3)
+        entry["startFrame"] = sf
+        entry["endFrame"] = ef
+        entry["durationInFrames"] = ef - sf
+        entry["startSec"] = round(sf / float(fps), 4)
+        entry["endSec"] = round(ef / float(fps), 4)
+        entry["splitConfidence"] = confidences[i]
+        mapped_steps.append(entry)
+        print(
+            f"[SYNC]   step {i + 1}/{len(steps)} ({entry['id']} / {entry['scene']}): "
+            f"{entry['startSec']:.2f}s -> {entry['endSec']:.2f}s ({entry['durationInFrames']}f) | "
+            f"exp_end={expected_secs[i]:.2f}s sil={sil_durs[i]:.2f}s | conf={confidences[i]}",
+            flush=True,
+        )
+
+    total_drift_sec = abs(mapped_steps[-1]["endSec"] - duration_sec)
+    print(
+        f"[SYNC] Alignment method={method} | total_drift={total_drift_sec:.4f}s "
+        f"(limit < {MAX_DRIFT_SEC:.2f}s)",
+        flush=True,
+    )
+    if total_drift_sec >= MAX_DRIFT_SEC:
+        raise RuntimeError(
+            f"Audio-visual drift {total_drift_sec:.4f}s exceeded {MAX_DRIFT_SEC:.2f}s limit!"
+        )
+    return mapped_steps, total_frames, method, total_drift_sec
+
+
+def build_dry_run_samples(steps: list[dict[str, Any]], sample_rate: int = DEFAULT_SAMPLE_RATE) -> np.ndarray:
+    """Build deterministic tone-burst preview audio separated by 0.85s silences so dry-run
+    exercises real ffmpeg silencedetect alignment end-to-end.
+    """
+    chunks: list[np.ndarray] = []
+    for i, step in enumerate(steps):
+        spoken = normalize_narration_for_tts(str(step.get("narration") or step.get("caption") or ""))
+        words = max(4, len(spoken.split()))
+        speech_dur = max(1.6, words / 2.6)
+        n = int(round(speech_dur * sample_rate))
+        t = np.linspace(0.0, speech_dur, n, endpoint=False)
+        tone = (0.18 * np.sin(2.0 * np.pi * (220.0 + i * 16.0) * t)).astype(np.float32)
+        fade = min(int(0.04 * sample_rate), n // 4)
+        if fade > 1:
+            tone[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            tone[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        chunks.append(tone)
+        if i < len(steps) - 1:
+            chunks.append(np.zeros(int(round(0.85 * sample_rate)), dtype=np.float32))
+    return np.concatenate(chunks) if chunks else np.zeros(sample_rate, dtype=np.float32)
+
+
 def _synth_pop(sample_rate: int, duration_sec: float = 0.085) -> np.ndarray:
     n = int(sample_rate * duration_sec)
     t = np.linspace(0.0, duration_sec, n, endpoint=False)
@@ -626,6 +989,8 @@ def normalize_episode(raw_episode: dict[str, Any]) -> dict[str, Any]:
             scene = "outro"
         elif sid == "hook":
             scene = "hook"
+        elif "concept" in sid:
+            scene = "concept"
         elif "complex" in sid:
             scene = "complexity_race"
         elif sid == "done":
@@ -745,6 +1110,17 @@ def normalize_episode(raw_episode: dict[str, Any]) -> dict[str, Any]:
             norm_step["array"] = list(s["array"])
         elif s.get("arrayValues") is not None:
             norm_step["array"] = list(s["arrayValues"])
+        for opt_key in (
+            "stackItems",
+            "stackValues",
+            "stackAction",
+            "stackActionItem",
+            "stackLabel",
+            "conceptText",
+            "conceptSubtitle",
+        ):
+            if s.get(opt_key) is not None:
+                norm_step[opt_key] = s[opt_key]
         if scene == "complexity_race" and complexity_cfg:
             norm_step["complexity"] = complexity_cfg
             comp = ep.get("complexity") or {}
@@ -790,7 +1166,38 @@ def build_timeline_payload(
     sfx_file: str | None,
     mode: str,
     sfx_start_after_sec: float = SFX_START_AFTER_SEC,
+    alignment_method: str | None = None,
+    total_drift_sec: float | None = None,
 ) -> dict[str, Any]:
+    audio_meta: dict[str, Any] = {
+        "voFile": vo_file,
+        "sfxFile": sfx_file,
+        "sampleRate": sample_rate,
+        "sfxStartAfterSec": sfx_start_after_sec,
+        "mode": mode,
+    }
+    if alignment_method is not None:
+        audio_meta["alignmentMethod"] = alignment_method
+    if total_drift_sec is not None:
+        audio_meta["totalDriftSec"] = round(total_drift_sec, 4)
+
+    ep_meta: dict[str, Any] = {
+        "id": episode.get("id", "episode"),
+        "dayLabel": episode.get("dayLabel", "SCRIPTWISE"),
+        "series": episode.get("series", "ScriptWise"),
+        "handle": episode.get("handle", "@stackbyankaj"),
+        "title": episode.get("title", "ScriptWise DSA Short"),
+        "subtitle": episode.get("subtitle", ""),
+        "target": episode.get("target"),
+        "array": episode.get("array", []),
+        "code": _normalize_code(episode.get("code")),
+        "outroRecipients": episode.get("outroRecipients", []),
+    }
+    if episode.get("arrayLabel") is not None:
+        ep_meta["arrayLabel"] = episode.get("arrayLabel")
+    if episode.get("targetLabel") is not None:
+        ep_meta["targetLabel"] = episode.get("targetLabel")
+
     return {
         "version": "1.0.0",
         "fps": FPS,
@@ -798,25 +1205,8 @@ def build_timeline_payload(
         "height": VIDEO_HEIGHT,
         "durationSec": round(duration_sec, 4),
         "durationInFrames": total_frames,
-        "episode": {
-            "id": episode.get("id", "episode"),
-            "dayLabel": episode.get("dayLabel", "SCRIPTWISE"),
-            "series": episode.get("series", "ScriptWise"),
-            "handle": episode.get("handle", "@stackbyankaj"),
-            "title": episode.get("title", "ScriptWise DSA Short"),
-            "subtitle": episode.get("subtitle", ""),
-            "target": episode.get("target"),
-            "array": episode.get("array", []),
-            "code": _normalize_code(episode.get("code")),
-            "outroRecipients": episode.get("outroRecipients", []),
-        },
-        "audio": {
-            "voFile": vo_file,
-            "sfxFile": sfx_file,
-            "sampleRate": sample_rate,
-            "sfxStartAfterSec": sfx_start_after_sec,
-            "mode": mode,
-        },
+        "episode": ep_meta,
+        "audio": audio_meta,
         "pausesSec": pauses_sec,
         "sfxEvents": sfx_events,
         "steps": mapped_steps,
@@ -880,8 +1270,10 @@ def main() -> int:
     sfx_path = output_dir / "sfx.wav"
     timeline_path = output_dir / "timeline.json"
 
-    narration_script = "\n\n".join(
-        (s.get("narration") or s.get("caption") or "").strip() for s in steps
+    narration_script = PAUSE_MARKER.join(
+        normalize_narration_for_tts((s.get("narration") or s.get("caption") or "").strip())
+        for s in steps
+        if (s.get("narration") or s.get("caption") or "").strip()
     ).strip()
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -905,6 +1297,8 @@ def main() -> int:
             sfx_file=None,
             mode="none",
             sfx_start_after_sec=sfx_start_after_sec,
+            alignment_method="timeline-only",
+            total_drift_sec=abs(mapped_steps[-1]["endSec"] - duration_sec),
         )
         timeline_path.write_text(json.dumps(timeline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"[SYNC] Wrote fallback timeline: {timeline_path} ({total_frames} frames / {duration_sec:.2f}s)", flush=True)
@@ -914,21 +1308,21 @@ def main() -> int:
 
     if args.dry_run:
         print(
-            f"[SYNC] Dry-run mode: generating silent preview vo.wav and synthesized sfx.wav "
-            f"(after {sfx_start_after_sec}s).",
+            f"[SYNC] Dry-run mode: generating tone-burst preview vo.wav and synthesized sfx.wav "
+            f"(after {sfx_start_after_sec}s) to verify silencedetect alignment.",
             flush=True,
         )
         sample_rate = DEFAULT_SAMPLE_RATE
-        duration_sec = build_dry_run_duration(steps)
-        vo_samples = np.zeros(int(round(duration_sec * sample_rate)), dtype=np.float32)
+        vo_samples = build_dry_run_samples(steps, sample_rate)
         write_wav_samples(vo_path, vo_samples, sample_rate)
+        duration_sec = len(vo_samples) / float(sample_rate)
         mode = "dry-run"
     else:
         if not api_key:
             print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
             return 1
         print(
-            f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL}...",
+            f"[TTS] Generating Hinglish voiceover using {GEMINI_TTS_MODEL} (1 call, normalized math/code)...",
             flush=True,
         )
         wav_bytes, sample_rate = generate_tts_wav(
@@ -943,7 +1337,13 @@ def main() -> int:
         mode = "gemini-tts"
 
     pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
-    mapped_steps, total_frames = map_steps_to_timeline(steps, duration_sec, pauses_sec, FPS)
+    mapped_steps, total_frames, alignment_method, total_drift_sec = align_steps_to_audio(
+        steps=steps,
+        wav_path=vo_path,
+        duration_sec=duration_sec,
+        pauses_sec=pauses_sec,
+        fps=FPS,
+    )
     sfx_samples, sfx_events = synthesize_sfx_track(
         mapped_steps=mapped_steps,
         total_samples=len(vo_samples),
@@ -964,6 +1364,8 @@ def main() -> int:
         sfx_file="sfx.wav",
         mode=mode,
         sfx_start_after_sec=sfx_start_after_sec,
+        alignment_method=alignment_method,
+        total_drift_sec=total_drift_sec,
     )
     timeline_path.write_text(
         json.dumps(timeline, indent=2, ensure_ascii=False) + "\n",
@@ -972,6 +1374,7 @@ def main() -> int:
 
     print(
         f"[SYNC] Done ({mode}): {duration_sec:.2f}s | {total_frames} frames @ {FPS}fps | "
+        f"method={alignment_method} | drift={total_drift_sec:.4f}s | "
         f"{len(pauses_sec)} pauses | {len(sfx_events)} SFX events (all >= {sfx_start_after_sec}s)",
         flush=True,
     )
