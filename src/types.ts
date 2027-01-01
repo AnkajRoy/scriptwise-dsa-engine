@@ -58,6 +58,47 @@ export interface DmRecipient {
   accentColor: string;
 }
 
+export type VisualType =
+  | 'array'
+  | 'stack'
+  | 'linked_list'
+  | 'tree'
+  | 'grid_graph'
+  | 'heap'
+  | 'dp_array'
+  | 'intervals'
+  | 'bars'
+  | 'buckets';
+
+export interface TreeNodeSpec {
+  id: number;
+  value: number | string;
+  left?: number | null;
+  right?: number | null;
+  rangeLabel?: string; // e.g. "(-∞, 5)" for Validate BST
+  state?: CellState;
+}
+
+export interface IntervalSpec {
+  start: number;
+  end: number;
+  label?: string;
+  state?: CellState;
+}
+
+export interface DpArrowSpec {
+  from: number;
+  to: number;
+  label?: string;
+  color?: string;
+}
+
+export interface BucketSpec {
+  freq: number;
+  items: (number | string)[];
+  active?: boolean;
+}
+
 export interface TimelineStep {
   id: string;
   scene: SceneKind;
@@ -92,10 +133,21 @@ export interface TimelineStep {
   conceptText?: string;
   conceptSubtitle?: string;
   // Optional Linked List visualization fields
-  visualType?: 'linked_list' | 'array' | 'stack' | (string & {});
+  visualType?: VisualType | (string & {});
   arrowDirections?: ('right' | 'left' | 'none')[];
   reversedCount?: number;
   nullLabel?: string;
+  // Optional Adaptive VisualStage override fields (future episodes)
+  treeNodes?: TreeNodeSpec[];
+  grid?: (number | string)[][];
+  gridVisited?: string[]; // "r,c" keys
+  islandsCount?: number;
+  heapItems?: (number | string)[];
+  dpValues?: (number | string)[];
+  dpArrows?: DpArrowSpec[];
+  intervals?: IntervalSpec[];
+  waterLevels?: number[];
+  buckets?: BucketSpec[];
   // Optional alignment diagnostics
   splitConfidence?: string;
 }
@@ -134,7 +186,7 @@ export interface TimelineData {
     target?: number | string;
     targetLabel?: string;
     arrayLabel?: string;
-    visualType?: 'linked_list' | 'array' | 'stack' | (string & {});
+    visualType?: VisualType | (string & {});
     nullLabel?: string;
     array: (number | string)[];
     code: CodeConfig;

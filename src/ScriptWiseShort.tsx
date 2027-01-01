@@ -10,19 +10,19 @@ import {
 import { loadFont as loadInter } from '@remotion/google-fonts/Inter';
 import { loadFont as loadJetBrainsMono } from '@remotion/google-fonts/JetBrainsMono';
 import {
-  ArrayStrip,
   CaptionBar,
   CodeSync,
   ComplexityRace,
   HeaderBar,
-  LinkedListView,
   SafeZoneFrame,
   ScriptWiseOutro,
   StackView,
-  isLinkedListEpisode,
+  VisualStage,
+  getDefaultVisualLabel,
+  resolveVisualType,
 } from './components';
 import { COLORS, DEFAULT_DM_RECIPIENTS, SAFE_ZONE } from './constants';
-import type { TimelineData, TimelineStep } from './types';
+import type { TimelineData, TimelineStep, VisualType } from './types';
 
 loadInter('normal', {
   weights: ['400', '500', '600', '700', '800'],
@@ -53,18 +53,19 @@ function buildArrayTitle(
   episode: TimelineData['episode'],
   arrayValues: (number | string)[],
   isSummary = false,
-  isLinkedList = false
+  visualType: VisualType = 'array'
 ): string {
-  const hasStrings = arrayValues.some((v) => typeof v === 'string');
   const baseLabel =
     episode.arrayLabel?.trim() ||
-    (isLinkedList
-      ? 'LINKED LIST'
-      : isSummary
-        ? 'RESULT'
-        : hasStrings
-          ? 'INPUT STRING'
-          : 'INPUT ARRAY');
+    getDefaultVisualLabel(visualType, arrayValues, isSummary);
+  // Dedicated adaptive views already render a topic pill on the right of the header.
+  if (
+    visualType !== 'array' &&
+    visualType !== 'stack' &&
+    visualType !== 'linked_list'
+  ) {
+    return baseLabel;
+  }
   const hasTarget =
     episode.target !== undefined &&
     episode.target !== null &&
@@ -103,14 +104,7 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
     activeStep.array ?? activeStep.arrayValues ?? timeline.episode.array;
   const activeLines = activeStep.activeLines ?? [];
 
-  const isLinkedList = isLinkedListEpisode(timeline.episode, activeStep);
-  const epHaystack =
-    `${timeline.episode.id} ${timeline.episode.title} ${timeline.episode.subtitle}`.toLowerCase();
-  const isCycleList =
-    isLinkedList &&
-    (epHaystack.includes('cycle') || epHaystack.includes('loop'));
-  const isReverseList =
-    isLinkedList && epHaystack.includes('reverse');
+  const visualType = resolveVisualType(timeline.episode, activeStep);
 
   const stackItems = activeStep.stackItems ?? activeStep.stackValues;
   const showStack =
@@ -122,7 +116,7 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
     timeline.episode,
     arrayValues,
     activeStep.scene === 'summary',
-    isLinkedList
+    visualType
   );
   const hasSummaryBullets = Boolean(
     activeStep.bullets && activeStep.bullets.length > 0
@@ -270,34 +264,16 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
                 flexShrink: 0,
               }}
             >
-              {!hasSummaryBullets &&
-                (isLinkedList ? (
-                  <LinkedListView
-                    values={arrayValues}
-                    cellStates={activeStep.cellStates}
-                    pointers={activeStep.pointers}
-                    stepFrame={stepFrame}
-                    expressionBadge={activeStep.expressionBadge}
-                    expressionTone={activeStep.expressionTone}
-                    title={arrayTitle}
-                    nullLabel={activeStep.nullLabel ?? timeline.episode.nullLabel}
-                    arrowDirections={activeStep.arrowDirections}
-                    reversedCount={activeStep.reversedCount}
-                    isCycle={isCycleList}
-                    isReverseEpisode={isReverseList}
-                    sceneKind={activeStep.scene}
-                  />
-                ) : (
-                  <ArrayStrip
-                    values={arrayValues}
-                    cellStates={activeStep.cellStates}
-                    pointers={activeStep.pointers}
-                    stepFrame={stepFrame}
-                    expressionBadge={activeStep.expressionBadge}
-                    expressionTone={activeStep.expressionTone}
-                    title={arrayTitle}
-                  />
-                ))}
+              {!hasSummaryBullets && (
+                <VisualStage
+                  visualType={visualType}
+                  episode={timeline.episode}
+                  step={activeStep}
+                  values={arrayValues}
+                  stepFrame={stepFrame}
+                  title={arrayTitle}
+                />
+              )}
 
               {hasSummaryBullets && activeStep.expressionBadge && (
                 <div
@@ -329,33 +305,14 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
             activeStep.scene === 'brute_force' ||
             activeStep.scene === 'optimal') && (
             <>
-              {isLinkedList ? (
-                <LinkedListView
-                  values={arrayValues}
-                  cellStates={activeStep.cellStates}
-                  pointers={activeStep.pointers}
-                  stepFrame={stepFrame}
-                  expressionBadge={activeStep.expressionBadge}
-                  expressionTone={activeStep.expressionTone}
-                  title={arrayTitle}
-                  nullLabel={activeStep.nullLabel ?? timeline.episode.nullLabel}
-                  arrowDirections={activeStep.arrowDirections}
-                  reversedCount={activeStep.reversedCount}
-                  isCycle={isCycleList}
-                  isReverseEpisode={isReverseList}
-                  sceneKind={activeStep.scene}
-                />
-              ) : (
-                <ArrayStrip
-                  values={arrayValues}
-                  cellStates={activeStep.cellStates}
-                  pointers={activeStep.pointers}
-                  stepFrame={stepFrame}
-                  expressionBadge={activeStep.expressionBadge}
-                  expressionTone={activeStep.expressionTone}
-                  title={arrayTitle}
-                />
-              )}
+              <VisualStage
+                visualType={visualType}
+                episode={timeline.episode}
+                step={activeStep}
+                values={arrayValues}
+                stepFrame={stepFrame}
+                title={arrayTitle}
+              />
 
               {showStack && timeline.episode.code.lines.length > 0 ? (
                 <div

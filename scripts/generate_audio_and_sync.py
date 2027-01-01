@@ -1122,6 +1122,16 @@ def normalize_episode(raw_episode: dict[str, Any]) -> dict[str, Any]:
             "arrowDirections",
             "reversedCount",
             "nullLabel",
+            "treeNodes",
+            "grid",
+            "gridVisited",
+            "islandsCount",
+            "heapItems",
+            "dpValues",
+            "dpArrows",
+            "intervals",
+            "waterLevels",
+            "buckets",
         ):
             if s.get(opt_key) is not None:
                 norm_step[opt_key] = s[opt_key]

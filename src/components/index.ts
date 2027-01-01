@@ -15,3 +15,23 @@ export { StackView } from './StackView';
 export type { StackViewProps } from './StackView';
 export { LinkedListView, isLinkedListEpisode } from './LinkedListView';
 export type { LinkedListViewProps } from './LinkedListView';
+export { TreeView } from './TreeView';
+export type { TreeViewProps } from './TreeView';
+export { GridGraphView } from './GridGraphView';
+export type { GridGraphViewProps } from './GridGraphView';
+export { HeapView } from './HeapView';
+export type { HeapViewProps } from './HeapView';
+export { DpArrayView } from './DpArrayView';
+export type { DpArrayViewProps } from './DpArrayView';
+export { IntervalsView } from './IntervalsView';
+export type { IntervalsViewProps } from './IntervalsView';
+export { BarChartView } from './BarChartView';
+export type { BarChartViewProps } from './BarChartView';
+export { BucketView } from './BucketView';
+export type { BucketViewProps } from './BucketView';
+export {
+  VisualStage,
+  resolveVisualType,
+  getDefaultVisualLabel,
+} from './VisualStage';
+export type { VisualStageProps } from './VisualStage';
