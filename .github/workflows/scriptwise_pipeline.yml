@@ -145,6 +145,12 @@ jobs:
               --dry-run
           fi
 
+      - name: Clear stale Remotion bundle cache & log commit SHA
+        if: steps.episode.outputs.found == 'true'
+        run: |
+          echo "Rendering from commit: $(git rev-parse --short HEAD) ($(git log -1 --pretty=%s))"
+          rm -rf build .remotion/cache node_modules/.cache out
+
       - name: Render 1080x1920 @ 30fps MP4 with Remotion
         if: steps.episode.outputs.found == 'true'
         run: |

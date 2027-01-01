@@ -15,9 +15,11 @@ import {
   CodeSync,
   ComplexityRace,
   HeaderBar,
+  LinkedListView,
   SafeZoneFrame,
   ScriptWiseOutro,
   StackView,
+  isLinkedListEpisode,
 } from './components';
 import { COLORS, DEFAULT_DM_RECIPIENTS, SAFE_ZONE } from './constants';
 import type { TimelineData, TimelineStep } from './types';
@@ -50,12 +52,19 @@ function findActiveStep(steps: TimelineStep[], frame: number): TimelineStep {
 function buildArrayTitle(
   episode: TimelineData['episode'],
   arrayValues: (number | string)[],
-  isSummary = false
+  isSummary = false,
+  isLinkedList = false
 ): string {
   const hasStrings = arrayValues.some((v) => typeof v === 'string');
   const baseLabel =
     episode.arrayLabel?.trim() ||
-    (isSummary ? 'RESULT' : hasStrings ? 'INPUT STRING' : 'INPUT ARRAY');
+    (isLinkedList
+      ? 'LINKED LIST'
+      : isSummary
+        ? 'RESULT'
+        : hasStrings
+          ? 'INPUT STRING'
+          : 'INPUT ARRAY');
   const hasTarget =
     episode.target !== undefined &&
     episode.target !== null &&
@@ -94,6 +103,15 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
     activeStep.array ?? activeStep.arrayValues ?? timeline.episode.array;
   const activeLines = activeStep.activeLines ?? [];
 
+  const isLinkedList = isLinkedListEpisode(timeline.episode, activeStep);
+  const epHaystack =
+    `${timeline.episode.id} ${timeline.episode.title} ${timeline.episode.subtitle}`.toLowerCase();
+  const isCycleList =
+    isLinkedList &&
+    (epHaystack.includes('cycle') || epHaystack.includes('loop'));
+  const isReverseList =
+    isLinkedList && epHaystack.includes('reverse');
+
   const stackItems = activeStep.stackItems ?? activeStep.stackValues;
   const showStack =
     Array.isArray(stackItems) ||
@@ -103,7 +121,8 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
   const arrayTitle = buildArrayTitle(
     timeline.episode,
     arrayValues,
-    activeStep.scene === 'summary'
+    activeStep.scene === 'summary',
+    isLinkedList
   );
   const hasSummaryBullets = Boolean(
     activeStep.bullets && activeStep.bullets.length > 0
@@ -251,17 +270,34 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
                 flexShrink: 0,
               }}
             >
-              {!hasSummaryBullets && (
-                <ArrayStrip
-                  values={arrayValues}
-                  cellStates={activeStep.cellStates}
-                  pointers={activeStep.pointers}
-                  stepFrame={stepFrame}
-                  expressionBadge={activeStep.expressionBadge}
-                  expressionTone={activeStep.expressionTone}
-                  title={arrayTitle}
-                />
-              )}
+              {!hasSummaryBullets &&
+                (isLinkedList ? (
+                  <LinkedListView
+                    values={arrayValues}
+                    cellStates={activeStep.cellStates}
+                    pointers={activeStep.pointers}
+                    stepFrame={stepFrame}
+                    expressionBadge={activeStep.expressionBadge}
+                    expressionTone={activeStep.expressionTone}
+                    title={arrayTitle}
+                    nullLabel={activeStep.nullLabel ?? timeline.episode.nullLabel}
+                    arrowDirections={activeStep.arrowDirections}
+                    reversedCount={activeStep.reversedCount}
+                    isCycle={isCycleList}
+                    isReverseEpisode={isReverseList}
+                    sceneKind={activeStep.scene}
+                  />
+                ) : (
+                  <ArrayStrip
+                    values={arrayValues}
+                    cellStates={activeStep.cellStates}
+                    pointers={activeStep.pointers}
+                    stepFrame={stepFrame}
+                    expressionBadge={activeStep.expressionBadge}
+                    expressionTone={activeStep.expressionTone}
+                    title={arrayTitle}
+                  />
+                ))}
 
               {hasSummaryBullets && activeStep.expressionBadge && (
                 <div
@@ -293,15 +329,33 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
             activeStep.scene === 'brute_force' ||
             activeStep.scene === 'optimal') && (
             <>
-              <ArrayStrip
-                values={arrayValues}
-                cellStates={activeStep.cellStates}
-                pointers={activeStep.pointers}
-                stepFrame={stepFrame}
-                expressionBadge={activeStep.expressionBadge}
-                expressionTone={activeStep.expressionTone}
-                title={arrayTitle}
-              />
+              {isLinkedList ? (
+                <LinkedListView
+                  values={arrayValues}
+                  cellStates={activeStep.cellStates}
+                  pointers={activeStep.pointers}
+                  stepFrame={stepFrame}
+                  expressionBadge={activeStep.expressionBadge}
+                  expressionTone={activeStep.expressionTone}
+                  title={arrayTitle}
+                  nullLabel={activeStep.nullLabel ?? timeline.episode.nullLabel}
+                  arrowDirections={activeStep.arrowDirections}
+                  reversedCount={activeStep.reversedCount}
+                  isCycle={isCycleList}
+                  isReverseEpisode={isReverseList}
+                  sceneKind={activeStep.scene}
+                />
+              ) : (
+                <ArrayStrip
+                  values={arrayValues}
+                  cellStates={activeStep.cellStates}
+                  pointers={activeStep.pointers}
+                  stepFrame={stepFrame}
+                  expressionBadge={activeStep.expressionBadge}
+                  expressionTone={activeStep.expressionTone}
+                  title={arrayTitle}
+                />
+              )}
 
               {showStack && timeline.episode.code.lines.length > 0 ? (
                 <div

@@ -13,3 +13,5 @@ export { HeaderBar } from './HeaderBar';
 export { CaptionBar } from './CaptionBar';
 export { StackView } from './StackView';
 export type { StackViewProps } from './StackView';
+export { LinkedListView, isLinkedListEpisode } from './LinkedListView';
+export type { LinkedListViewProps } from './LinkedListView';

@@ -91,6 +91,11 @@ export interface TimelineStep {
   // Optional Concept-Intro card fields
   conceptText?: string;
   conceptSubtitle?: string;
+  // Optional Linked List visualization fields
+  visualType?: 'linked_list' | 'array' | 'stack' | (string & {});
+  arrowDirections?: ('right' | 'left' | 'none')[];
+  reversedCount?: number;
+  nullLabel?: string;
   // Optional alignment diagnostics
   splitConfidence?: string;
 }
@@ -129,6 +134,8 @@ export interface TimelineData {
     target?: number | string;
     targetLabel?: string;
     arrayLabel?: string;
+    visualType?: 'linked_list' | 'array' | 'stack' | (string & {});
+    nullLabel?: string;
     array: (number | string)[];
     code: CodeConfig;
     outroRecipients: DmRecipient[];

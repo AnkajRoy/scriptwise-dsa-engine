@@ -1118,6 +1118,10 @@ def normalize_episode(raw_episode: dict[str, Any]) -> dict[str, Any]:
             "stackLabel",
             "conceptText",
             "conceptSubtitle",
+            "visualType",
+            "arrowDirections",
+            "reversedCount",
+            "nullLabel",
         ):
             if s.get(opt_key) is not None:
                 norm_step[opt_key] = s[opt_key]
@@ -1197,6 +1201,10 @@ def build_timeline_payload(
         ep_meta["arrayLabel"] = episode.get("arrayLabel")
     if episode.get("targetLabel") is not None:
         ep_meta["targetLabel"] = episode.get("targetLabel")
+    if episode.get("visualType") is not None:
+        ep_meta["visualType"] = episode.get("visualType")
+    if episode.get("nullLabel") is not None:
+        ep_meta["nullLabel"] = episode.get("nullLabel")
 
     return {
         "version": "1.0.0",
