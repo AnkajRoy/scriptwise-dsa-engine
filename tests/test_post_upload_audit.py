@@ -193,10 +193,99 @@ def test_score_and_pass_calculation():
     score_ok, passed_ok, tips_ok = audit.compute_score_and_improvements(
         [{"severity": "warning", "auto_rule": "lufs_out_of_range", "message": "low", "component": "audio", "timestamp_sec": None}]
     )
-    assert score_ok == 92 and passed_ok is True
+    assert score_ok == 88 and passed_ok is True
     assert len(tips_ok) == 1
 
+    # 2 major issues: 100 - 24 = 76 < 85 -> fail
+    score_two_major, passed_two_major, _ = audit.compute_score_and_improvements(
+        [
+            {"severity": "major", "auto_rule": "narration_visual_parity_mismatch", "message": "parity", "component": "parity", "timestamp_sec": None},
+            {"severity": "major", "auto_rule": "complexity_bar_missing_ops", "message": "ops", "component": "parity", "timestamp_sec": None},
+        ]
+    )
+    assert score_two_major == 76 and passed_two_major is False
+
+    # 1 minor issue: 100 - 5 = 95 >= 85 -> pass
+    score_minor, passed_minor, _ = audit.compute_score_and_improvements(
+        [{"severity": "minor", "auto_rule": "weak_scene_transition", "message": "subtle", "component": "visual", "timestamp_sec": None}]
+    )
+    assert score_minor == 95 and passed_minor is True
+
+    # 1 critical issue: 100 - 30 = 70 -> instant fail
     score_bad, passed_bad, _ = audit.compute_score_and_improvements(
         [{"severity": "critical", "auto_rule": "audio_clipping", "message": "clip", "component": "audio", "timestamp_sec": None}]
     )
-    assert score_bad == 75 and passed_bad is False
+    assert score_bad == 70 and passed_bad is False
+
+
+def test_voice_visual_parity_audit_flags_unbacked_inputs():
+    # Unbacked dual lists narration + missing ComplexityRace ops text
+    bad_ll = {
+        "id": "day99_custom_ll",
+        "title": "Custom List Puzzle",
+        "youtube": {"title": "Clean", "description": "Clean"},
+        "instagram": {"caption": "Clean"},
+        "steps": [
+            {"id": "s1", "scene": "hook", "narration": "Do sorted lists l1 aur l2 ko compare karo."},
+            {"id": "s2", "scene": "complexity_race", "narration": "Fast", "complexity": {"bars": [{"label": "Opt"}]}},
+        ],
+    }
+    _, issues_ll = audit.analyze_compliance(bad_ll, {"episode": bad_ll, "steps": bad_ll["steps"]})
+    rules_ll = {i["auto_rule"] for i in issues_ll}
+    assert "narration_visual_parity_mismatch" in rules_ll
+    assert "complexity_bar_missing_ops" in rules_ll
+
+    # Unbacked gas & cost narration
+    bad_gas = {
+        "id": "day99_route",
+        "title": "Route Puzzle",
+        "youtube": {"title": "Clean", "description": "Clean"},
+        "instagram": {"caption": "Clean"},
+        "steps": [
+            {"id": "s1", "scene": "hook", "narration": "Check gas aur cost difference at each station."},
+        ],
+    }
+    _, issues_gas = audit.analyze_compliance(bad_gas, {"episode": bad_gas, "steps": bad_gas["steps"]})
+    assert "narration_visual_parity_mismatch" in {i["auto_rule"] for i in issues_gas}
+
+    # Explicit dual lists + gas/cost pass cleanly with zero parity mismatches
+    good_dual = {
+        "id": "day99_merge_ok",
+        "title": "Merge Two Sorted Lists",
+        "list1": [1, 3, 5],
+        "list2": [2, 4, 6],
+        "youtube": {"title": "Clean", "description": "Clean"},
+        "instagram": {"caption": "Clean"},
+        "steps": [
+            {"id": "s1", "scene": "hook", "narration": "Do sorted lists l1 aur l2 ko merge karo."},
+            {
+                "id": "s2",
+                "scene": "complexity_race",
+                "narration": "Space",
+                "complexity": {
+                    "bars": [
+                        {"label": "Copy", "value": "O(n+m)", "detail": "Allocates", "pct": 100, "tone": "red"},
+                        {"label": "In-Place", "value": "O(1)", "detail": "Relinks", "pct": 12, "tone": "green"},
+                    ]
+                },
+            },
+        ],
+    }
+    metrics_ok, issues_ok = audit.analyze_compliance(good_dual, {"episode": good_dual, "steps": good_dual["steps"]})
+    assert metrics_ok["parity_warnings"] == []
+    assert issues_ok == []
+
+
+def test_cover_frame0_match_gate():
+    cover = np.full((192, 108, 3), 180, dtype=np.uint8)
+    matching = np.full((192, 108, 3), 175, dtype=np.uint8)
+    wrong_hook = np.full((192, 108, 3), 20, dtype=np.uint8)
+
+    ok = audit.compare_frame_to_cover(matching, cover)
+    assert ok["matches_cover"] is True
+    assert ok["mean_abs_diff"] == pytest.approx(5.0)
+
+    bad = audit.compare_frame_to_cover(wrong_hook, cover)
+    assert bad["matches_cover"] is False
+    assert bad["mean_abs_diff"] == pytest.approx(160.0)
+

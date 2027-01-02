@@ -181,20 +181,20 @@ jobs:
           if ! command -v ffmpeg >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           fi
-          # Bake CoverCard cleanly onto first 2 frames (0.066s @ 30fps, zero audio drift)
-          ffmpeg -y -v error -i out/scriptwise_short.mp4 -i out/cover.png \
-            -filter_complex "[1:v]scale=1080:1920[cov];[0:v][cov]overlay=0:0:enable='lt(n,2)'[v]" \
+          # Bake CoverCard reliably onto first 3 frames (0.10s @ 30fps, zero audio shift, opaque cover)
+          ffmpeg -y -v error -i out/scriptwise_short.mp4 -loop 1 -i out/cover.png \
+            -filter_complex "[1:v]scale=1080:1920,format=yuv420p[cov];[0:v][cov]overlay=0:0:enable='lt(n,3)':shortest=1,format=yuv420p[v]" \
             -map "[v]" -map "0:a?" -c:v libx264 -pix_fmt yuv420p -crf 20 -c:a copy -movflags +faststart \
-            out/scriptwise_short_covered.mp4
-          mv out/scriptwise_short_covered.mp4 out/scriptwise_short.mp4
+            out/final.mp4
+          cp -f out/final.mp4 out/scriptwise_short.mp4
 
       - name: Upload rendered MP4 & cover backup artifact
-        if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/scriptwise_short.mp4') != ''
+        if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/final.mp4') != ''
         uses: actions/upload-artifact@v4
         with:
           name: scriptwise-short-${{ github.run_number }}
           path: |
-            out/scriptwise_short.mp4
+            out/final.mp4
             out/cover.png
             public/timeline.json
           retention-days: 30
@@ -229,7 +229,7 @@ jobs:
           fi
           python3 scripts/publish.py \
             --episode "${{ steps.episode.outputs.episode_path }}" \
-            --video out/scriptwise_short.mp4 \
+            --video out/final.mp4 \
             $EXTRA_ARGS
 
       - name: Move completed episode to ScriptWise_Done on Google Drive
@@ -243,7 +243,7 @@ jobs:
             --done-folder-id "$GDRIVE_DONE_FOLDER_ID"
 
       - name: Post-upload QA audit & Drive feedback report
-        if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/scriptwise_short.mp4') != ''
+        if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/final.mp4') != ''
         env:
           GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
           DRIVE_FEEDBACK_FOLDER_ID_SECRET: ${{ secrets.DRIVE_FEEDBACK_FOLDER_ID }}
@@ -252,10 +252,11 @@ jobs:
         run: |
           export DRIVE_FEEDBACK_FOLDER_ID="${DRIVE_FEEDBACK_FOLDER_ID_SECRET:-12YKB_zl1iy41wm_WGFmvK5RkFRZrc9JW}"
           python3 scripts/post_upload_audit.py \
-            --video out/scriptwise_short.mp4 \
+            --video out/final.mp4 \
             --timeline public/timeline.json \
             --vo public/vo.wav \
             --sfx public/sfx.wav \
+            --cover out/cover.png \
             --episode "${{ steps.episode.outputs.episode_path }}" \
             --feedback-folder-id "$DRIVE_FEEDBACK_FOLDER_ID" || true
 

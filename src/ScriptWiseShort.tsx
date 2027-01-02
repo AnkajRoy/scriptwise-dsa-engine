@@ -19,6 +19,7 @@ import {
   StackView,
   VisualStage,
   getDefaultVisualLabel,
+  resolveComplexityHeading,
   resolveVisualType,
 } from './components';
 import { COLORS, DEFAULT_DM_RECIPIENTS, SAFE_ZONE } from './constants';
@@ -199,7 +200,12 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
                   color: COLORS.text,
                 }}
               >
-                {activeStep.title}
+                {activeStep.scene === 'complexity_race'
+                  ? resolveComplexityHeading(
+                      activeStep.title,
+                      activeStep.complexity?.title
+                    )
+                  : activeStep.title}
               </div>
               {activeStep.scene === 'hook' && timeline.episode.subtitle && (
                 <div

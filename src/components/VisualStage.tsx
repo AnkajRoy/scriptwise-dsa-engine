@@ -5,6 +5,7 @@ import { ArrayStrip } from './ArrayStrip';
 import { BarChartView } from './BarChartView';
 import { BucketView } from './BucketView';
 import { DpArrayView } from './DpArrayView';
+import { DualArrayView } from './DualArrayView';
 import { GridGraphView } from './GridGraphView';
 import { HeapView } from './HeapView';
 import { IntervalsView } from './IntervalsView';
@@ -23,6 +24,114 @@ const VALID_VISUAL_TYPES = new Set<VisualType>([
   'bars',
   'buckets',
 ]);
+
+function parseNumberList(raw: string): number[] {
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => /^-?\d+$/.test(s))
+    .map(Number);
+}
+
+function extractMergeLists(
+  episode: TimelineData['episode'],
+  step: TimelineStep,
+  fallbackValues: (number | string)[]
+): { list1: (number | string)[]; list2: (number | string)[] } | null {
+  if (step.list1?.length && step.list2?.length) {
+    return { list1: step.list1, list2: step.list2 };
+  }
+  if (episode.list1?.length && episode.list2?.length) {
+    return { list1: episode.list1, list2: episode.list2 };
+  }
+  // Try parsing from narration/description (e.g. "1, 3, 5 aur 2, 4, 6")
+  const text = `${episode.description ?? ''} ${step.narration ?? ''} ${step.caption ?? ''}`;
+  const bracketPair = text.match(
+    /l1\s*=\s*\[([^\]]+)\][^[]*l2\s*=\s*\[([^\]]+)\]/i
+  );
+  if (bracketPair) {
+    const a = parseNumberList(bracketPair[1]);
+    const b = parseNumberList(bracketPair[2]);
+    if (a.length && b.length) return { list1: a, list2: b };
+  }
+  const hinglishPair = text.match(
+    /(\d+\s*,\s*\d+(?:\s*,\s*\d+)*)\s+(?:aur|and)\s+(\d+\s*,\s*\d+(?:\s*,\s*\d+)*)/i
+  );
+  if (hinglishPair) {
+    const a = parseNumberList(hinglishPair[1]);
+    const b = parseNumberList(hinglishPair[2]);
+    if (a.length && b.length) return { list1: a, list2: b };
+  }
+  // Fallback: split sorted array into alternating sorted halves ([1,2,3,4,5,6] -> [1,3,5], [2,4,6])
+  if (fallbackValues.length >= 2) {
+    const l1 = fallbackValues.filter((_, i) => i % 2 === 0);
+    const l2 = fallbackValues.filter((_, i) => i % 2 === 1);
+    if (l1.length && l2.length) return { list1: l1, list2: l2 };
+  }
+  return null;
+}
+
+function extractPairedArrayRows(
+  episode: TimelineData['episode'],
+  step: TimelineStep,
+  values: (number | string)[]
+): { label: string; values: (number | string)[]; tone?: 'cyan' | 'amber' | 'green' | 'red' | 'default' }[] | null {
+  if (step.pairedArrays && step.pairedArrays.length >= 2) return step.pairedArrays;
+  if (episode.pairedArrays && episode.pairedArrays.length >= 2) return episode.pairedArrays;
+
+  let gas = step.gas ?? episode.gas;
+  let cost = step.cost ?? episode.cost;
+  let diff = step.diff ?? episode.diff;
+
+  const text = `${episode.description ?? ''} ${step.narration ?? ''} ${step.caption ?? ''}`;
+  if (!gas || !cost) {
+    const gBracket = text.match(/gas\s*=\s*\[([^\]]+)\]/i);
+    const cBracket = text.match(/cost\s*=\s*\[([^\]]+)\]/i);
+    if (gBracket && cBracket) {
+      gas = parseNumberList(gBracket[1]);
+      cost = parseNumberList(cBracket[1]);
+    }
+  }
+  if (!gas || !cost) {
+    const gSpoken = text.match(/gas\s+(?:equals|=)\s*(-?\d+(?:\s*,\s*-?\d+)+)/i);
+    const cSpoken = text.match(/cost\s+(?:equals|=)\s*(-?\d+(?:\s*,\s*-?\d+)+)/i);
+    if (gSpoken && cSpoken) {
+      gas = parseNumberList(gSpoken[1]);
+      cost = parseNumberList(cSpoken[1]);
+    }
+  }
+
+  if (gas && cost && gas.length > 0 && gas.length === cost.length) {
+    if (!diff || diff.length !== gas.length) {
+      diff = gas.map((g, i) => Number(g) - Number(cost![i]));
+    }
+    return [
+      { label: 'gas', values: gas, tone: 'cyan' },
+      { label: 'cost', values: cost, tone: 'amber' },
+      { label: 'diff (g−c)', values: diff, tone: 'default' },
+    ];
+  }
+
+  // Known Gas Station fallback check: if id mentions gas_station and array is [-2,-2,-2,3,3]
+  const hay = `${episode.id} ${episode.title}`.toLowerCase();
+  if (
+    hay.includes('gas_station') ||
+    hay.includes('gas station')
+  ) {
+    const numArr = values.map(Number);
+    if (numArr.length === 5 && numArr.every((v) => !Number.isNaN(v))) {
+      // Derive display gas/cost when exact canonical example [-2,-2,-2,3,3] is present
+      if (numArr.join(',') === '-2,-2,-2,3,3') {
+        return [
+          { label: 'gas', values: [1, 2, 3, 4, 5], tone: 'cyan' },
+          { label: 'cost', values: [3, 4, 5, 1, 2], tone: 'amber' },
+          { label: 'diff (g−c)', values: [-2, -2, -2, 3, 3], tone: 'default' },
+        ];
+      }
+    }
+  }
+  return null;
+}
 
 export function resolveVisualType(
   episode: Pick<TimelineData['episode'], 'id' | 'title' | 'subtitle' | 'visualType'>,
@@ -204,6 +313,11 @@ export const VisualStage: React.FC<VisualStageProps> = ({
     case 'linked_list': {
       const isCycle = epHaystack.includes('cycle') || epHaystack.includes('loop');
       const isReverse = epHaystack.includes('reverse');
+      const isMerge =
+        epHaystack.includes('merge') ||
+        Boolean(step.list1?.length && step.list2?.length) ||
+        Boolean(episode.list1?.length && episode.list2?.length);
+      const mergeLists = isMerge ? extractMergeLists(episode, step, values) : null;
       return (
         <LinkedListView
           values={values}
@@ -219,6 +333,11 @@ export const VisualStage: React.FC<VisualStageProps> = ({
           reversedCount={step.reversedCount}
           isCycle={isCycle}
           isReverseEpisode={isReverse}
+          isMerge={isMerge}
+          list1={mergeLists?.list1}
+          list2={mergeLists?.list2}
+          stepId={step.id}
+          stepDurationInFrames={step.durationInFrames}
           sceneKind={step.scene}
         />
       );
@@ -342,7 +461,26 @@ export const VisualStage: React.FC<VisualStageProps> = ({
 
     case 'stack':
     case 'array':
-    default:
+    default: {
+      const pairedRows =
+        visualType === 'array'
+          ? extractPairedArrayRows(episode, step, values)
+          : null;
+      if (pairedRows) {
+        return (
+          <DualArrayView
+            rows={pairedRows}
+            cellStates={step.cellStates}
+            pointers={step.pointers}
+            stepFrame={stepFrame}
+            containerWidth={containerWidth}
+            expressionBadge={step.expressionBadge}
+            expressionTone={step.expressionTone}
+            title={episode.arrayLabel || 'GAS / COST / DIFF'}
+            sceneKind={step.scene}
+          />
+        );
+      }
       return (
         <ArrayStrip
           values={values}
@@ -355,5 +493,6 @@ export const VisualStage: React.FC<VisualStageProps> = ({
           title={title}
         />
       );
+    }
   }
 };

@@ -368,7 +368,8 @@ export const CoverCard: React.FC<CoverCardProps> = ({ timeline }) => {
       style={{
         width: 1080,
         height: 1920,
-        // Full 100% brightness rich dark-navy gradient (never dim/faded!)
+        // Solid opaque navy base guarantees zero PNG alpha bleed-through when baked onto MP4 frames 0..2
+        backgroundColor: '#081022',
         background: `radial-gradient(circle at 50% 24%, ${topic.glow} 0%, rgba(15, 29, 64, 0.85) 38%, #0B152C 74%, #081022 100%)`,
         fontFamily: "'Inter', sans-serif",
         opacity: 1,
@@ -419,8 +420,9 @@ export const CoverCard: React.FC<CoverCardProps> = ({ timeline }) => {
           right: 64,
           borderRadius: 42,
           border: `3px solid ${topic.accent}66`,
+          backgroundColor: '#0B142A',
           background:
-            'linear-gradient(180deg, rgba(16, 29, 60, 0.78) 0%, rgba(11, 20, 42, 0.88) 100%)',
+            'linear-gradient(180deg, rgba(16, 29, 60, 0.92) 0%, rgba(11, 20, 42, 0.96) 100%)',
           boxShadow: `0 0 60px ${topic.glow}, inset 0 0 40px rgba(255,255,255,0.04)`,
           padding: '68px 56px 56px',
           display: 'flex',

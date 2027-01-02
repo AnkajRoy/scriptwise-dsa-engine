@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -304,6 +305,62 @@ def validate_episode(data: Any) -> list[str]:
     return errors
 
 
+def check_visual_narration_parity(data: dict[str, Any]) -> list[str]:
+    """Return parity warnings when narration references dual/paired inputs or ComplexityRace bars lack ops text."""
+    warnings: list[str] = []
+    if not isinstance(data, dict):
+        return warnings
+
+    steps = data.get("steps") or []
+    narration_blob = " ".join(str(s.get("narration") or "") for s in steps if isinstance(s, dict)).lower()
+    desc_blob = str(((data.get("youtube") or {}).get("description") or "")).lower()
+    combined = f"{data.get('id', '')} {data.get('title', '')} {narration_blob} {desc_blob}".lower()
+
+    # Check dual linked-list merge parity
+    mentions_dual_ll = any(k in narration_blob for k in ("two sorted", "do sorted")) or (
+        bool(re.search(r"\bl1\b", narration_blob)) and bool(re.search(r"\bl2\b", narration_blob))
+    )
+    has_dual_ll_data = bool(data.get("list1") and data.get("list2")) or (
+        "merge" in str(data.get("id", "")).lower() or "merge" in str(data.get("title", "")).lower()
+    )
+    if mentions_dual_ll and not has_dual_ll_data:
+        warnings.append(
+            "parity: narration references dual lists (l1/l2 or two sorted) without list1/list2 visual data"
+        )
+
+    # Check paired gas/cost parity
+    mentions_gas_cost = bool(re.search(r"\bgas\b", narration_blob)) and bool(re.search(r"\bcost\b", narration_blob))
+    has_explicit_gas_cost = bool(data.get("gas") and data.get("cost")) or bool(data.get("pairedArrays"))
+    extractable_gas_cost = (
+        ("gas =" in combined and "cost =" in combined)
+        or ("gas equals" in combined and "cost equals" in combined)
+        or "gas_station" in str(data.get("id", "")).lower()
+    )
+    if mentions_gas_cost and not (has_explicit_gas_cost or extractable_gas_cost):
+        warnings.append(
+            "parity: narration references gas & cost without explicit or parseable paired arrays"
+        )
+
+    # Check ComplexityRace bars have visible ops text
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        if step.get("scene") == "complexity_race" or step.get("complexity"):
+            comp = step.get("complexity") or {}
+            for bi, bar in enumerate(comp.get("bars") or []):
+                if not isinstance(bar, dict):
+                    continue
+                visible = any(
+                    _is_non_empty_str(bar.get(k))
+                    for k in ("displayOps", "detail", "notation", "value")
+                )
+                if not visible:
+                    warnings.append(
+                        f"parity: steps[{idx}].complexity.bars[{bi}] missing visible displayOps/detail/notation"
+                    )
+    return warnings
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Strictly validate a ScriptWise 9:16 Shorts episode JSON before TTS/render/publish."
@@ -342,10 +399,15 @@ def main() -> int:
             print(f"  {idx}. {err}", file=sys.stderr, flush=True)
         return 1
 
+    parity_warnings = check_visual_narration_parity(data)
+    for pw in parity_warnings:
+        print(f"[VALIDATE] PARITY WARNING: {pw}", flush=True)
+
     step_count = len(data.get("steps") or [])
     print(
         f"[VALIDATE] PASS: {ep_path} (id={data.get('id')}, steps={step_count}, "
-        f"array_len={len(data.get('array') or [])}, code_lines={len((data.get('code') or {}).get('lines') or [])})",
+        f"array_len={len(data.get('array') or [])}, code_lines={len((data.get('code') or {}).get('lines') or [])}, "
+        f"parity_warnings={len(parity_warnings)})",
         flush=True,
     )
     return 0

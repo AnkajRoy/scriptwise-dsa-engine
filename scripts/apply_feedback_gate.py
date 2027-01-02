@@ -36,6 +36,7 @@ CRITICAL_AUTO_RULES = frozenset(
         "frozen_frame",
         "invalid_video_spec",
         "dim_frame_0",
+        "cover_not_baked",
     }
 )
 

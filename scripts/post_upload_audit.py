@@ -64,6 +64,7 @@ FROZEN_MAX_SEC = 2.5
 TRANSITION_MIN_DIFF = 1.5
 FRAME0_MIN_LUMA = 18.0
 FRAME0_MIN_CONTRAST_STD = 14.0
+COVER_FRAME0_MAX_DIFF = 22.0
 
 # Banned slang patterns (word-boundary matched to avoid false positives like 'your')
 BANNED_SLANG_PATTERNS = (
@@ -444,10 +445,24 @@ def evaluate_frame_brightness(
     }
 
 
+def compare_frame_to_cover(
+    frame0_rgb: np.ndarray,
+    cover_rgb: np.ndarray,
+    max_diff: float = COVER_FRAME0_MAX_DIFF,
+) -> dict[str, Any]:
+    """Compare downscaled RGB24 frame 0 against rendered CoverCard image."""
+    diff = float(np.mean(np.abs(frame0_rgb.astype(np.float32) - cover_rgb.astype(np.float32))))
+    return {
+        "mean_abs_diff": round(diff, 2),
+        "matches_cover": diff <= max_diff,
+    }
+
+
 def analyze_visual_quality(
     video_path: Path,
     timeline: dict[str, Any],
     specs: dict[str, Any],
+    cover_path: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     issues: list[dict[str, Any]] = []
 
@@ -484,7 +499,7 @@ def analyze_visual_quality(
     if specs["pix_fmt"].lower() != "yuv420p":
         issues.append(
             _issue(
-                "warning",
+                "major",
                 "visual",
                 None,
                 f"Pixel format '{specs['pix_fmt']}' != yuv420p (IG/YT compatibility risk)",
@@ -495,6 +510,8 @@ def analyze_visual_quality(
     # Frame-0 brightness / contrast gate (prevents dim/faded IG & YT thumbnails)
     frame0 = extract_single_frame(video_path, 0.0)
     frame0_stats: dict[str, Any] = {"mean_luma": None, "contrast_std": None, "is_dim": False}
+    frame0_cover_diff: float | None = None
+    frame0_matches_cover: bool | None = None
     if frame0 is not None:
         frame0_stats = evaluate_frame_brightness(frame0)
         if frame0_stats["is_dim"]:
@@ -508,6 +525,23 @@ def analyze_visual_quality(
                     "dim_frame_0",
                 )
             )
+        if cover_path is not None and cover_path.exists():
+            cover_frame = extract_single_frame(cover_path, 0.0)
+            if cover_frame is not None:
+                cmp_res = compare_frame_to_cover(frame0, cover_frame)
+                frame0_cover_diff = cmp_res["mean_abs_diff"]
+                frame0_matches_cover = cmp_res["matches_cover"]
+                if not frame0_matches_cover:
+                    issues.append(
+                        _issue(
+                            "critical",
+                            "visual",
+                            0.0,
+                            f"Frame 0 does not match CoverCard (mean_abs_diff={frame0_cover_diff:.2f} > {COVER_FRAME0_MAX_DIFF:.1f}); "
+                            "raw hook/code screen may be showing on frame 0",
+                            "cover_not_baked",
+                        )
+                    )
 
     sample_fps = 2.0
     frames = extract_downscaled_frames(video_path, sample_fps=sample_fps)
@@ -595,6 +629,8 @@ def analyze_visual_quality(
         "frame0_mean_luma": frame0_stats["mean_luma"],
         "frame0_contrast_std": frame0_stats["contrast_std"],
         "frame0_is_dim": frame0_stats["is_dim"],
+        "frame0_cover_diff": frame0_cover_diff,
+        "frame0_matches_cover": frame0_matches_cover,
         "sampled_frames": len(frames),
         "blank_frame_count": len(blank_timestamps),
         "max_frozen_sec": round(max_frozen_sec, 2),
@@ -797,14 +833,34 @@ def analyze_compliance(
         if lbl in ep_blob:
             stale_hits.append(lbl)
             issues.append(
-                _issue("warning", "compliance", None, f"Stale hardcoded label '{lbl}' detected", "stale_hardcoded_label")
+                _issue("major", "compliance", None, f"Stale hardcoded label '{lbl}' detected", "stale_hardcoded_label")
             )
+
+    # Voice-vs-visual parity audit (dual lists, paired gas/cost arrays, ComplexityRace ops text)
+    parity_source: dict[str, Any] = (
+        episode_data
+        if isinstance(episode_data, dict)
+        else {**(timeline.get("episode") or {}), "steps": timeline.get("steps") or []}
+    )
+    parity_warnings = ve.check_visual_narration_parity(parity_source)
+    for pw in parity_warnings:
+        is_comp_ops = "complexity.bars" in pw
+        issues.append(
+            _issue(
+                "major",
+                "parity",
+                None,
+                pw,
+                "complexity_bar_missing_ops" if is_comp_ops else "narration_visual_parity_mismatch",
+            )
+        )
 
     metrics = {
         "banned_slang_hits": slang_hits,
         "raw_arrow_fields": arrow_hits,
         "complexity_schema_errors": complexity_errors,
         "stale_label_hits": stale_hits,
+        "parity_warnings": parity_warnings,
     }
     return metrics, issues
 
@@ -827,24 +883,27 @@ def compute_score_and_improvements(issues: list[dict[str, Any]]) -> tuple[int, b
         "invalid_video_spec": "Verify Remotion renders 1080x1920 @ 30fps H.264 before publishing.",
         "invalid_pix_fmt": "Transcode MP4 with -pix_fmt yuv420p for universal YouTube/IG compatibility.",
         "blank_or_solid_frame": "Verify frame-0 full opacity and component rendering across every scene.",
-        "dim_frame_0": "Bake CoverCard onto first 2 frames and set thumb_offset=0 / cover_url so IG/YT covers stay bright.",
+        "dim_frame_0": "Bake CoverCard onto first 3 frames and set thumb_offset=0 / cover_url so IG/YT covers stay bright.",
+        "cover_not_baked": "Bake out/cover.png into the first 3 frames of out/final.mp4 using -loop 1 overlay enable='lt(n,3)':shortest=1.",
         "frozen_frame": "Add subtle micro-motion every 2-3 seconds so active trace steps stay visually alive.",
         "weak_scene_transition": "Add distinct slide/scale cue on scene transitions so consecutive steps differ clearly.",
         "banned_slang": "Remove banned slang words from episode narration JSON before TTS generation.",
         "raw_arrow_in_metadata": "Replace raw '->' with '→' or 'to' in YouTube/Instagram metadata.",
         "invalid_complexity_bars": "Ensure complexity.bars matches {label, notation, displayOps, ratio, color, badge} or alternate schema.",
+        "complexity_bar_missing_ops": "Populate visible displayOps/detail/notation on every ComplexityRace bar so both bars show readable metrics.",
+        "narration_visual_parity_mismatch": "Supply explicit list1/list2 or paired gas/cost arrays whenever narration references dual/paired data structures.",
         "stale_hardcoded_label": "Replace hardcoded SORTED ARRAY / TARGET SUM with dynamic episode labels.",
     }
 
     for item in issues:
-        sev = item["severity"]
+        sev = str(item.get("severity") or "").lower()
         if sev == "critical":
-            score -= 25
+            score -= 30
             has_critical = True
-        elif sev == "warning":
-            score -= 8
+        elif sev in ("major", "warning"):
+            score -= 12
         else:
-            score -= 2
+            score -= 5
         rule = item["auto_rule"]
         if rule not in seen_rules:
             seen_rules.add(rule)
@@ -852,7 +911,7 @@ def compute_score_and_improvements(issues: list[dict[str, Any]]) -> tuple[int, b
                 improvements.append(rule_to_advice[rule])
 
     score = max(0, min(100, score))
-    passed = (not has_critical) and score >= 60
+    passed = (not has_critical) and score >= 85
     return score, passed, improvements
 
 
@@ -947,6 +1006,7 @@ def run_audit(
     vo_path: Path | None = None,
     sfx_path: Path | None = None,
     episode_path: Path | None = None,
+    cover_path: Path | None = None,
     skip_whisper: bool = False,
     whisper_model: str = gas.DEFAULT_WHISPER_MODEL,
     whisper_language: str = gas.DEFAULT_WHISPER_LANGUAGE,
@@ -968,7 +1028,7 @@ def run_audit(
         video_path, timeline, whisper_model=whisper_model, whisper_language=whisper_language, skip_whisper=skip_whisper
     )
     audio_metrics, audio_issues = analyze_audio_quality(video_path, sfx_path, duration_sec)
-    visual_metrics, visual_issues = analyze_visual_quality(video_path, timeline, specs)
+    visual_metrics, visual_issues = analyze_visual_quality(video_path, timeline, specs, cover_path=cover_path)
     comp_metrics, comp_issues = analyze_compliance(episode_data, timeline)
 
     all_issues = sync_issues + audio_issues + visual_issues + comp_issues
@@ -998,6 +1058,7 @@ def main() -> int:
     parser.add_argument("--timeline", default="public/timeline.json")
     parser.add_argument("--vo", default="public/vo.wav")
     parser.add_argument("--sfx", default="public/sfx.wav")
+    parser.add_argument("--cover", default=None, help="Optional path to rendered CoverCard PNG for frame-0 match check.")
     parser.add_argument("--episode", default=None)
     parser.add_argument("--output", default=None, help="Optional local output path for feedback JSON.")
     parser.add_argument(
@@ -1022,6 +1083,7 @@ def main() -> int:
 
     vo_path = Path(args.vo) if args.vo else None
     sfx_path = Path(args.sfx) if args.sfx else None
+    cover_path = Path(args.cover) if args.cover else None
     episode_path = Path(args.episode) if args.episode else None
 
     report = run_audit(
@@ -1030,6 +1092,7 @@ def main() -> int:
         vo_path=vo_path,
         sfx_path=sfx_path,
         episode_path=episode_path,
+        cover_path=cover_path,
         skip_whisper=args.skip_whisper,
         whisper_model=args.whisper_model,
         whisper_language=args.whisper_language,

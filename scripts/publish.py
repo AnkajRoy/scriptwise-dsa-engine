@@ -253,11 +253,12 @@ def ensure_instagram_compliant_mp4(video_path: Path) -> Path:
 def bake_cover_into_mp4(
     video_path: Path,
     cover_path: Path,
-    frames: int = 2,
+    frames: int = 3,
 ) -> Path:
-    """Overlay cover.png cleanly onto the first N frames (default 2 = 0.066s @ 30fps).
+    """Overlay cover.png cleanly onto the first N frames (default 3 = 0.10s @ 30fps).
 
-    Preserves exact audio timing, duration, and every subsequent video frame.
+    Uses -loop 1 + shortest=1 so every requested frame receives the cover PNG while
+    preserving exact audio timing, duration, and every subsequent video frame.
     """
     if not cover_path.exists():
         print(f"[COVER] Warning: cover image not found at {cover_path}; skipping bake.", file=sys.stderr, flush=True)
@@ -267,7 +268,7 @@ def bake_cover_into_mp4(
         print("[COVER] Warning: ffmpeg not found on PATH; skipping cover bake.", file=sys.stderr, flush=True)
         return video_path
 
-    out_path = video_path.with_name(f"{video_path.stem}_covered.mp4")
+    out_path = video_path.with_name(f"{video_path.stem}_final.mp4")
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -275,10 +276,12 @@ def bake_cover_into_mp4(
         "error",
         "-i",
         str(video_path),
+        "-loop",
+        "1",
         "-i",
         str(cover_path),
         "-filter_complex",
-        f"[1:v]scale=1080:1920[cov];[0:v][cov]overlay=0:0:enable='lt(n,{max(1, int(frames))})'[v]",
+        f"[1:v]scale=1080:1920,format=yuv420p[cov];[0:v][cov]overlay=0:0:enable='lt(n,{max(1, int(frames))})':shortest=1,format=yuv420p[v]",
         "-map",
         "[v]",
         "-map",
@@ -726,7 +729,7 @@ def main() -> int:
             print(f"[YOUTUBE] ERROR: {exc}", file=sys.stderr, flush=True)
 
     if not args.dry_run and args.bake_cover and cover_path and cover_path.exists():
-        video_path = bake_cover_into_mp4(video_path, cover_path, frames=2)
+        video_path = bake_cover_into_mp4(video_path, cover_path, frames=3)
 
     # Instagram Reels
     if args.skip_instagram:

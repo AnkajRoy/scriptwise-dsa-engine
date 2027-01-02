@@ -23,6 +23,12 @@ export interface LinkedListViewProps {
   isReverseEpisode?: boolean;
   /** Scene/step hint so hook/brute_force stay forward while trace/summary flip cleanly. */
   sceneKind?: string;
+  /** Optional dual-list merge mode props (e.g. Day 22 Merge Two Sorted Lists). */
+  list1?: (number | string)[];
+  list2?: (number | string)[];
+  isMerge?: boolean;
+  stepId?: string;
+  stepDurationInFrames?: number;
 }
 
 const TONE_COLORS = {
@@ -178,8 +184,33 @@ export const LinkedListView: React.FC<LinkedListViewProps> = ({
   isCycle = false,
   isReverseEpisode = false,
   sceneKind = 'optimal',
+  list1,
+  list2,
+  isMerge = false,
+  stepId = '',
+  stepDurationInFrames = 120,
 }) => {
   const { fps } = useVideoConfig();
+
+  // Authentic 3-row Merge Mode (l1, l2, Merged with dummy node)
+  if (isMerge && list1 && list1.length > 0 && list2 && list2.length > 0) {
+    return (
+      <MergeListPanel
+        l1={list1}
+        l2={list2}
+        mergedValues={values}
+        stepFrame={stepFrame}
+        stepDurationInFrames={stepDurationInFrames}
+        stepId={stepId}
+        sceneKind={sceneKind}
+        containerWidth={containerWidth}
+        expressionBadge={expressionBadge}
+        expressionTone={expressionTone}
+        nullLabel={nullLabel ?? 'NULL'}
+      />
+    );
+  }
+
   const count = values.length;
 
   const badgePop = spring({
@@ -732,4 +763,450 @@ const LegendDot: React.FC<{ color: string; label: string }> = ({ color, label })
     />
     <span>{label}</span>
   </span>
+);
+
+const MergeListPanel: React.FC<{
+  l1: (number | string)[];
+  l2: (number | string)[];
+  mergedValues: (number | string)[];
+  stepFrame: number;
+  stepDurationInFrames: number;
+  stepId: string;
+  sceneKind: string;
+  containerWidth: number;
+  expressionBadge?: string;
+  expressionTone?: 'neutral' | 'yellow' | 'red' | 'green';
+  nullLabel: string;
+}> = ({
+  l1,
+  l2,
+  mergedValues,
+  stepFrame,
+  stepDurationInFrames,
+  stepId,
+  sceneKind,
+  containerWidth,
+  expressionBadge,
+  expressionTone = 'neutral',
+  nullLabel,
+}) => {
+  const sid = stepId.toLowerCase();
+  const isFinal =
+    sceneKind === 'summary' ||
+    sid.includes('trace2') ||
+    sid.includes('trace_2') ||
+    sid.includes('done');
+  const isTrace1 = !isFinal && sceneKind === 'optimal';
+
+  const isSubStep2 = isTrace1 && stepFrame >= Math.max(15, Math.floor(stepDurationInFrames * 0.48));
+
+  // Determine exact consumed counts, active head pointers, comparison state, and attached merged chain
+  let l1Consumed = 0;
+  let l2Consumed = 0;
+  let l1Ptr = 0;
+  let l2Ptr = 0;
+  let attached: (number | string)[] = [];
+  let dynamicBadge = expressionBadge ?? 'Compare heads & attach smaller';
+  let dynamicTone = expressionTone;
+
+  if (sceneKind === 'hook' || sceneKind === 'brute_force') {
+    l1Consumed = 0;
+    l2Consumed = 0;
+    l1Ptr = 0;
+    l2Ptr = 0;
+    attached = [];
+    dynamicBadge = sceneKind === 'hook' ? 'Two separate sorted lists → merge with dummy' : expressionBadge ?? 'Avoid head edge-case bugs';
+  } else if (isFinal) {
+    l1Consumed = l1.length;
+    l2Consumed = l2.length;
+    l1Ptr = -1;
+    l2Ptr = -1;
+    attached = mergedValues.length > 0 ? mergedValues : [...l1, ...l2];
+    dynamicBadge = 'return dummy.next ✓';
+    dynamicTone = 'green';
+  } else if (isSubStep2) {
+    // Sub-step 2: 1 already attached; now compare 3 vs 2 -> attach 2!
+    l1Consumed = 1;
+    l2Consumed = 0;
+    l1Ptr = 1;
+    l2Ptr = 0;
+    attached = [l1[0], l2[0]];
+    dynamicBadge = `${l1[1]} vs ${l2[0]} → attach ${l2[0]} (l2 advances)`;
+    dynamicTone = 'yellow';
+  } else {
+    // Sub-step 1: compare 1 vs 2 -> attach 1!
+    l1Consumed = 0;
+    l2Consumed = 0;
+    l1Ptr = 0;
+    l2Ptr = 0;
+    attached = [l1[0]];
+    dynamicBadge = `${l1[0]} vs ${l2[0]} → attach ${l1[0]} (l1 advances)`;
+    dynamicTone = 'yellow';
+  }
+
+  const badgeStyle = TONE_COLORS[dynamicTone] ?? TONE_COLORS.neutral;
+  const labelW = 104;
+  const nodeSz = 56;
+  const arrowW = 24;
+  const nullW = 62;
+
+  const renderInputRow = (
+    rowName: string,
+    items: (number | string)[],
+    consumedCount: number,
+    activeIdx: number,
+    accent: string,
+    isWinnerHead: boolean
+  ) => (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 14, width: '100%' }}>
+      <div
+        style={{
+          width: labelW,
+          flexShrink: 0,
+          padding: '8px 10px',
+          borderRadius: 12,
+          backgroundColor: `${accent}20`,
+          border: `2px solid ${accent}`,
+          fontFamily: "'JetBrains Mono', monospace",
+          fontSize: 18,
+          fontWeight: 800,
+          color: accent,
+          textAlign: 'center',
+          boxSizing: 'border-box',
+        }}
+      >
+        {rowName}
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'nowrap' }}>
+        {items.map((val, idx) => {
+          const isConsumed = idx < consumedCount;
+          const isHead = idx === activeIdx;
+          const isComparing = sceneKind === 'optimal' && !isFinal && isHead;
+          const border = isConsumed
+            ? 'rgba(71, 85, 105, 0.5)'
+            : isWinnerHead && isHead
+              ? COLORS.green
+              : isComparing
+                ? COLORS.yellow
+                : accent;
+          const bg = isConsumed
+            ? 'rgba(15, 23, 42, 0.45)'
+            : isWinnerHead && isHead
+              ? COLORS.greenBg
+              : isComparing
+                ? COLORS.yellowBg
+                : `${accent}1A`;
+          const textCol = isConsumed
+            ? '#64748B'
+            : isWinnerHead && isHead
+              ? '#A7F3D0'
+              : isComparing
+                ? '#FEF08A'
+                : '#F8FAFC';
+
+          return (
+            <React.Fragment key={`${rowName}-${idx}-${val}`}>
+              <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                {isHead && (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: -24,
+                      padding: '1px 8px',
+                      borderRadius: 999,
+                      backgroundColor: isWinnerHead ? COLORS.green : accent,
+                      color: '#07090F',
+                      fontFamily: "'JetBrains Mono', monospace",
+                      fontSize: 11,
+                      fontWeight: 900,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {rowName === 'l1' ? 'p1' : 'p2'}
+                  </span>
+                )}
+                <div
+                  style={{
+                    width: nodeSz,
+                    height: nodeSz,
+                    borderRadius: 16,
+                    backgroundColor: bg,
+                    border: `3px solid ${border}`,
+                    boxShadow: isComparing ? `0 0 18px ${isWinnerHead ? COLORS.green : COLORS.yellow}66` : 'none',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: 24,
+                    fontWeight: 800,
+                    color: textCol,
+                    opacity: isConsumed ? 0.35 : 1,
+                    textDecoration: isConsumed ? 'line-through' : 'none',
+                    boxSizing: 'border-box',
+                  }}
+                >
+                  {val}
+                </div>
+              </div>
+              <TinyArrow width={arrowW} color={isConsumed ? '#475569' : accent} opacity={isConsumed ? 0.35 : 0.9} />
+            </React.Fragment>
+          );
+        })}
+        <NullPill label={nullLabel} width={nullW} accent={consumedCount >= items.length ? COLORS.green : '#64748B'} dimmed={consumedCount < items.length} />
+      </div>
+    </div>
+  );
+
+  // Compact node size for row 3 so dummy + 6 nodes + NULL fit inside containerWidth cleanly
+  const mNodeSz = attached.length >= 5 ? 50 : 56;
+  const mArrowW = attached.length >= 5 ? 18 : 24;
+  const l1Wins = sceneKind === 'optimal' && !isFinal && !isSubStep2;
+  const l2Wins = sceneKind === 'optimal' && !isFinal && isSubStep2;
+
+  return (
+    <div
+      style={{
+        width: containerWidth,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+      }}
+    >
+      {/* Header row */}
+      <div
+        style={{
+          width: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          marginBottom: 12,
+          paddingInline: 6,
+        }}
+      >
+        <span
+          style={{
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 20,
+            fontWeight: 600,
+            color: COLORS.textMuted,
+            letterSpacing: '0.1em',
+          }}
+        >
+          MERGE TWO SORTED LISTS
+        </span>
+        <span
+          style={{
+            padding: '4px 12px',
+            borderRadius: 999,
+            backgroundColor: isFinal ? COLORS.greenBg : 'rgba(129, 140, 248, 0.16)',
+            border: `1.5px solid ${isFinal ? COLORS.green : COLORS.brandIndigo}`,
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 15,
+            fontWeight: 800,
+            color: isFinal ? '#A7F3D0' : '#C7D2FE',
+          }}
+        >
+          {isFinal ? 'MERGED ✓' : sceneKind === 'hook' ? '2 INPUT LISTS' : 'DUMMY HEAD'}
+        </span>
+      </div>
+
+      {/* 3-row merge card */}
+      <div
+        style={{
+          width: containerWidth,
+          padding: '32px 22px 24px',
+          borderRadius: 26,
+          backgroundColor: 'rgba(13, 17, 23, 0.82)',
+          border: `1.5px solid ${COLORS.borderStrong}`,
+          boxShadow: '0 20px 50px rgba(0, 0, 0, 0.42)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 32,
+          boxSizing: 'border-box',
+        }}
+      >
+        {renderInputRow('l1', l1, l1Consumed, l1Ptr, '#38BDF8', l1Wins)}
+        {renderInputRow('l2', l2, l2Consumed, l2Ptr, '#C084FC', l2Wins)}
+
+        {/* Row 3: Merged result starting with dummy node */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 14,
+            width: '100%',
+            paddingTop: 18,
+            borderTop: '1.5px dashed rgba(148, 163, 184, 0.32)',
+          }}
+        >
+          <div
+            style={{
+              width: labelW,
+              flexShrink: 0,
+              padding: '8px 10px',
+              borderRadius: 12,
+              backgroundColor: COLORS.greenBg,
+              border: `2px solid ${COLORS.green}`,
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 17,
+              fontWeight: 800,
+              color: '#A7F3D0',
+              textAlign: 'center',
+              boxSizing: 'border-box',
+            }}
+          >
+            Merged
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'nowrap' }}>
+            {/* Dummy head node */}
+            <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+              <span
+                style={{
+                  position: 'absolute',
+                  top: -22,
+                  fontFamily: "'JetBrains Mono', monospace",
+                  fontSize: 11,
+                  fontWeight: 800,
+                  color: '#A5B4FC',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                dummy
+              </span>
+              <div
+                style={{
+                  width: mNodeSz + 10,
+                  height: mNodeSz,
+                  borderRadius: 14,
+                  backgroundColor: 'rgba(129, 140, 248, 0.16)',
+                  border: `2.5px dashed ${COLORS.brandIndigo}`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontFamily: "'JetBrains Mono', monospace",
+                  fontSize: 20,
+                  fontWeight: 800,
+                  color: '#C7D2FE',
+                  boxSizing: 'border-box',
+                }}
+              >
+                0
+              </div>
+            </div>
+
+            {attached.length === 0 ? (
+              <>
+                <TinyArrow width={mArrowW} color={COLORS.brandIndigo} opacity={0.65} />
+                <div
+                  style={{
+                    padding: '8px 18px',
+                    borderRadius: 12,
+                    border: '2px dashed rgba(148, 163, 184, 0.4)',
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: 16,
+                    fontWeight: 700,
+                    color: '#94A3B8',
+                  }}
+                >
+                  tail = dummy (ready)
+                </div>
+              </>
+            ) : (
+              <>
+                {attached.map((val, idx) => {
+                  const isTail = idx === attached.length - 1;
+                  return (
+                    <React.Fragment key={`m-${idx}-${val}`}>
+                      <TinyArrow width={mArrowW} color={COLORS.green} opacity={0.95} />
+                      <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                        {isTail && (
+                          <span
+                            style={{
+                              position: 'absolute',
+                              top: -22,
+                              padding: '1px 7px',
+                              borderRadius: 999,
+                              backgroundColor: COLORS.green,
+                              color: '#07090F',
+                              fontFamily: "'JetBrains Mono', monospace",
+                              fontSize: 11,
+                              fontWeight: 900,
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            tail
+                          </span>
+                        )}
+                        <div
+                          style={{
+                            width: mNodeSz,
+                            height: mNodeSz,
+                            borderRadius: 14,
+                            backgroundColor: COLORS.greenBg,
+                            border: `3px solid ${COLORS.green}`,
+                            boxShadow: isFinal || isTail ? '0 0 18px rgba(52, 211, 153, 0.35)' : 'none',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontFamily: "'JetBrains Mono', monospace",
+                            fontSize: mNodeSz >= 54 ? 23 : 21,
+                            fontWeight: 800,
+                            color: '#A7F3D0',
+                            boxSizing: 'border-box',
+                          }}
+                        >
+                          {val}
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                })}
+                {isFinal && (
+                  <>
+                    <TinyArrow width={mArrowW} color={COLORS.green} opacity={0.9} />
+                    <NullPill label={nullLabel} width={58} accent={COLORS.green} />
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Expression badge */}
+      {dynamicBadge && (
+        <div
+          style={{
+            marginTop: 18,
+            padding: '12px 26px',
+            borderRadius: 16,
+            backgroundColor: badgeStyle.bg,
+            border: `2px solid ${badgeStyle.border}`,
+            color: badgeStyle.text,
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 25,
+            fontWeight: 700,
+            opacity: 1,
+            textAlign: 'center',
+            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
+          }}
+        >
+          {dynamicBadge}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const TinyArrow: React.FC<{ width: number; color: string; opacity?: number }> = ({
+  width,
+  color,
+  opacity = 1,
+}) => (
+  <svg width={width} height={20} viewBox={`0 0 ${width} 20`} style={{ flexShrink: 0, opacity }}>
+    <line x1={2} y1={10} x2={width - 7} y2={10} stroke={color} strokeWidth={3} strokeLinecap="round" />
+    <path d={`M ${width - 9} 4 L ${width - 1} 10 L ${width - 9} 16 z`} fill={color} />
+  </svg>
 );

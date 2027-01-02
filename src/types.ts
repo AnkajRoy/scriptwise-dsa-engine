@@ -99,6 +99,12 @@ export interface BucketSpec {
   active?: boolean;
 }
 
+export interface PairedArrayRow {
+  label: string;
+  values: (number | string)[];
+  tone?: 'cyan' | 'amber' | 'green' | 'red' | 'default';
+}
+
 export interface TimelineStep {
   id: string;
   scene: SceneKind;
@@ -137,6 +143,13 @@ export interface TimelineStep {
   arrowDirections?: ('right' | 'left' | 'none')[];
   reversedCount?: number;
   nullLabel?: string;
+  // Optional Multi-Input fields (Merge Two Sorted Lists, Gas Station, etc.)
+  list1?: (number | string)[];
+  list2?: (number | string)[];
+  gas?: number[];
+  cost?: number[];
+  diff?: number[];
+  pairedArrays?: PairedArrayRow[];
   // Optional Adaptive VisualStage override fields (future episodes)
   treeNodes?: TreeNodeSpec[];
   grid?: (number | string)[][];
@@ -189,6 +202,13 @@ export interface TimelineData {
     visualType?: VisualType | (string & {});
     nullLabel?: string;
     array: (number | string)[];
+    list1?: (number | string)[];
+    list2?: (number | string)[];
+    gas?: number[];
+    cost?: number[];
+    diff?: number[];
+    pairedArrays?: PairedArrayRow[];
+    description?: string;
     code: CodeConfig;
     outroRecipients: DmRecipient[];
   };

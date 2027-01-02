@@ -1443,6 +1443,12 @@ def build_timeline_payload(
         ep_meta["visualType"] = episode.get("visualType")
     if episode.get("nullLabel") is not None:
         ep_meta["nullLabel"] = episode.get("nullLabel")
+    for extra_key in ("list1", "list2", "gas", "cost", "diff", "pairedArrays"):
+        if episode.get(extra_key) is not None:
+            ep_meta[extra_key] = episode.get(extra_key)
+    yt_desc = (episode.get("youtube") or {}).get("description") if isinstance(episode.get("youtube"), dict) else None
+    if yt_desc:
+        ep_meta["description"] = str(yt_desc)
 
     return {
         "version": "1.0.0",

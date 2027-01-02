@@ -2,7 +2,11 @@ export { ArrayStrip } from './ArrayStrip';
 export type { ArrayStripProps } from './ArrayStrip';
 export { Pointer } from './Pointer';
 export type { PointerProps } from './Pointer';
-export { ComplexityRace } from './ComplexityRace';
+export {
+  ComplexityRace,
+  resolveComplexityHeading,
+  resolveBarOpsLabel,
+} from './ComplexityRace';
 export type { ComplexityRaceProps } from './ComplexityRace';
 export { CodeSync } from './CodeSync';
 export type { CodeSyncProps } from './CodeSync';
@@ -15,6 +19,8 @@ export { StackView } from './StackView';
 export type { StackViewProps } from './StackView';
 export { LinkedListView, isLinkedListEpisode } from './LinkedListView';
 export type { LinkedListViewProps } from './LinkedListView';
+export { DualArrayView } from './DualArrayView';
+export type { DualArrayViewProps } from './DualArrayView';
 export { TreeView } from './TreeView';
 export type { TreeViewProps } from './TreeView';
 export { GridGraphView } from './GridGraphView';
