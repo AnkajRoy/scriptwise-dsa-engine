@@ -65,7 +65,7 @@ export const Pointer: React.FC<PointerProps> = ({
         flexDirection: isTop ? 'column' : 'column-reverse',
         alignItems: 'center',
         transform: `translateY(${translateY}px) scale(${0.85 + 0.15 * appearProgress})`,
-        opacity: Math.min(1, appearProgress),
+        opacity: 1,
         zIndex: 10,
         pointerEvents: 'none',
       }}

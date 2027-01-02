@@ -35,3 +35,17 @@ export {
   getDefaultVisualLabel,
 } from './VisualStage';
 export type { VisualStageProps } from './VisualStage';
+export {
+  CoverCard,
+  COVER_TOPIC_STYLES,
+  resolveCoverTopic,
+  resolveCoverMetadata,
+  cleanCoverHeadline,
+  splitHeadlineIntoTwoLines,
+} from './CoverCard';
+export type {
+  CoverCardProps,
+  CoverMetadata,
+  CoverTopicKey,
+  CoverTopicStyle,
+} from './CoverCard';

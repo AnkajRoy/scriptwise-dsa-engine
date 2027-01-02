@@ -250,6 +250,59 @@ def ensure_instagram_compliant_mp4(video_path: Path) -> Path:
     return out_path
 
 
+def bake_cover_into_mp4(
+    video_path: Path,
+    cover_path: Path,
+    frames: int = 2,
+) -> Path:
+    """Overlay cover.png cleanly onto the first N frames (default 2 = 0.066s @ 30fps).
+
+    Preserves exact audio timing, duration, and every subsequent video frame.
+    """
+    if not cover_path.exists():
+        print(f"[COVER] Warning: cover image not found at {cover_path}; skipping bake.", file=sys.stderr, flush=True)
+        return video_path
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("[COVER] Warning: ffmpeg not found on PATH; skipping cover bake.", file=sys.stderr, flush=True)
+        return video_path
+
+    out_path = video_path.with_name(f"{video_path.stem}_covered.mp4")
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(video_path),
+        "-i",
+        str(cover_path),
+        "-filter_complex",
+        f"[1:v]scale=1080:1920[cov];[0:v][cov]overlay=0:0:enable='lt(n,{max(1, int(frames))})'[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-crf",
+        "20",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    print(
+        f"[COVER] Baking {cover_path.name} into first {frames} frame(s) of {video_path.name} -> {out_path.name}...",
+        flush=True,
+    )
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
 def persist_publish_state(
     episode_path: Path,
     episode: dict[str, Any],
@@ -350,16 +403,17 @@ def _cleanup_temp_github_release(gh_bin: str, repo: str, tag_name: str) -> None:
         )
 
 
-def _create_temp_github_release_asset(
+def _create_temp_github_release_assets(
     gh_bin: str,
     repo: str,
     tag_name: str,
-    asset_path: Path,
-) -> str:
-    """Upload IG-ready MP4 as a temporary GitHub Release asset and return its public HTTPS URL."""
+    asset_paths: list[Path],
+) -> dict[str, str]:
+    """Upload assets to a temporary GitHub Release and return {filename: public HTTPS URL}."""
+    names = ", ".join(p.name for p in asset_paths)
     print(
         f"[INSTAGRAM] Creating temporary GitHub release '{tag_name}' in {repo} "
-        f"with asset {asset_path.name}...",
+        f"with asset(s) {names}...",
         flush=True,
     )
     create_proc = subprocess.run(
@@ -368,13 +422,13 @@ def _create_temp_github_release_asset(
             "release",
             "create",
             tag_name,
-            str(asset_path),
+            *[str(p) for p in asset_paths],
             "--repo",
             repo,
             "--title",
             f"Temp IG upload {tag_name}",
             "--notes",
-            "Temporary release asset for Instagram Reels video_url ingestion (auto-deleted).",
+            "Temporary release asset(s) for Instagram Reels video_url/cover_url ingestion (auto-deleted).",
             "--latest=false",
         ],
         capture_output=True,
@@ -403,45 +457,51 @@ def _create_temp_github_release_asset(
     )
     release_data = json.loads(view_proc.stdout)
     assets = release_data.get("assets") or []
-    download_url = ""
+    url_map: dict[str, str] = {}
     for asset in assets:
-        if asset.get("name") == asset_path.name and asset.get("url"):
-            download_url = str(asset["url"])
-            break
-    if not download_url and assets and assets[0].get("url"):
-        download_url = str(assets[0]["url"])
-    if not download_url.startswith("https://"):
-        raise RuntimeError(f"Temporary release asset missing valid HTTPS URL: {release_data}")
+        name = str(asset.get("name") or "")
+        url = str(asset.get("url") or "")
+        if name and url.startswith("https://"):
+            url_map[name] = url
 
-    # Confirm the public HTTPS URL is reachable (follows GitHub's 302 redirect to CDN)
-    try:
-        head_resp = requests.head(download_url, allow_redirects=True, timeout=30)
-        print(
-            f"[INSTAGRAM] Verified public asset URL HTTP {head_resp.status_code}: {download_url}",
-            flush=True,
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(
-            f"[INSTAGRAM] Warning: HEAD check on asset URL failed ({exc}); proceeding with {download_url}",
-            file=sys.stderr,
-            flush=True,
-        )
+    for p in asset_paths:
+        if p.name not in url_map:
+            raise RuntimeError(f"Temporary release missing valid HTTPS URL for '{p.name}': {release_data}")
+        try:
+            head_resp = requests.head(url_map[p.name], allow_redirects=True, timeout=30)
+            print(
+                f"[INSTAGRAM] Verified public asset URL HTTP {head_resp.status_code}: {url_map[p.name]}",
+                flush=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[INSTAGRAM] Warning: HEAD check on '{p.name}' failed ({exc}); proceeding.",
+                file=sys.stderr,
+                flush=True,
+            )
 
-    return download_url
+    return url_map
+
+
+def _create_temp_github_release_asset(
+    gh_bin: str,
+    repo: str,
+    tag_name: str,
+    asset_path: Path,
+) -> str:
+    """Backward-compatible single-asset wrapper around _create_temp_github_release_assets."""
+    return _create_temp_github_release_assets(gh_bin, repo, tag_name, [asset_path])[asset_path.name]
 
 
 def upload_instagram_reel(
     video_path: Path,
     episode: dict[str, Any],
+    cover_path: Path | None = None,
 ) -> dict[str, Any]:
     """Publish Reel via Instagram Graph API v22.0 video_url using a temporary GitHub Release asset.
 
-    1. Transcodes MP4 to IG-ready spec (H.264 High yuv420p + AAC 44100 Hz stereo + faststart).
-    2. Uploads it to a temporary GitHub Release (`tmp-ig-<run_id>-<episode_id>`).
-    3. Creates a REELS container via POST /{IG_USER_ID}/media with `video_url`.
-    4. Polls /{creation_id}?fields=status_code,status every 10s (up to 3 min) until FINISHED.
-    5. Calls POST /{IG_USER_ID}/media_publish.
-    6. Always deletes the temporary GitHub release and tag in a `finally` block.
+    Always sets thumb_offset=0 AND attaches cover_url when cover_path exists so
+    Instagram's 4:5 profile grid always shows the bright high-contrast cover.
     """
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
@@ -467,25 +527,37 @@ def upload_instagram_reel(
     safe_ep_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(episode.get("id") or "episode")).strip("-") or "episode"
     tag_name = f"tmp-ig-{run_id}-{safe_ep_id}"
 
-    try:
-        video_url = _create_temp_github_release_asset(gh_bin, repo, tag_name, ig_video_path)
+    upload_assets = [ig_video_path]
+    has_cover = bool(cover_path and cover_path.exists())
+    if has_cover and cover_path is not None:
+        upload_assets.append(cover_path)
 
-        # Step 1: Create REELS container using public video_url
+    try:
+        url_map = _create_temp_github_release_assets(gh_bin, repo, tag_name, upload_assets)
+        video_url = url_map[ig_video_path.name]
+        cover_url = url_map[cover_path.name] if (has_cover and cover_path is not None) else None
+
+        # Step 1: Create REELS container using public video_url + cover_url / thumb_offset=0
         def _create_container() -> dict[str, Any]:
             create_url = f"{IG_GRAPH_BASE}/{ig_user_id}/media"
             print(
-                f"[INSTAGRAM] Creating REELS container via video_url at {create_url}...",
+                f"[INSTAGRAM] Creating REELS container via video_url at {create_url} "
+                f"(thumb_offset=0, cover_url={'yes' if cover_url else 'no'})...",
                 flush=True,
             )
+            payload: dict[str, str] = {
+                "media_type": "REELS",
+                "video_url": video_url,
+                "caption": caption,
+                "share_to_feed": "true",
+                "thumb_offset": "0",
+                "access_token": ig_access_token,
+            }
+            if cover_url:
+                payload["cover_url"] = cover_url
             resp = requests.post(
                 create_url,
-                data={
-                    "media_type": "REELS",
-                    "video_url": video_url,
-                    "caption": caption,
-                    "share_to_feed": "true",
-                    "access_token": ig_access_token,
-                },
+                data=payload,
                 timeout=60,
             )
             print(
@@ -565,6 +637,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Publish ScriptWise Short to YouTube Shorts & Instagram Reels.")
     parser.add_argument("--episode", required=True, help="Path to episode JSON file")
     parser.add_argument("--video", required=True, help="Path to rendered MP4 file")
+    parser.add_argument("--cover", default="", help="Optional CoverCard PNG path (e.g. out/cover.png) for IG cover_url")
+    parser.add_argument("--bake-cover", action="store_true", help="Overlay --cover onto first 2 frames of --video before upload")
     parser.add_argument("--drive-file-id", default="", help="Optional Google Drive file ID to persist publish state")
     parser.add_argument("--skip-youtube", action="store_true", help="Skip YouTube upload")
     parser.add_argument("--skip-instagram", action="store_true", help="Skip Instagram upload")
@@ -574,6 +648,7 @@ def main() -> int:
 
     episode_path = Path(args.episode)
     video_path = Path(args.video)
+    cover_path = Path(args.cover) if args.cover.strip() else None
     if not episode_path.exists():
         print(f"ERROR: Episode JSON not found: {episode_path}", file=sys.stderr)
         return 1
@@ -650,6 +725,9 @@ def main() -> int:
             errors.append(f"YouTube: {exc}")
             print(f"[YOUTUBE] ERROR: {exc}", file=sys.stderr, flush=True)
 
+    if not args.dry_run and args.bake_cover and cover_path and cover_path.exists():
+        video_path = bake_cover_into_mp4(video_path, cover_path, frames=2)
+
     # Instagram Reels
     if args.skip_instagram:
         print("[INSTAGRAM] Skipped via flag.", flush=True)
@@ -670,7 +748,7 @@ def main() -> int:
         print("[INSTAGRAM] Credentials not configured; skipping Instagram upload.", flush=True)
     else:
         try:
-            ig_resp = upload_instagram_reel(video_path, episode)
+            ig_resp = upload_instagram_reel(video_path, episode, cover_path=cover_path)
             instagram_done = True
             ig_state = dict(episode.get("instagram") or {})
             ig_state["published"] = True

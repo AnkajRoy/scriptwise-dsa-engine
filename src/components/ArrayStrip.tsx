@@ -264,7 +264,7 @@ export const ArrayStrip: React.FC<ArrayStripProps> = ({
             fontSize: 28,
             fontWeight: 700,
             transform: `scale(${0.92 + 0.08 * badgePop})`,
-            opacity: Math.min(1, badgePop + 0.25),
+            opacity: 1,
             boxShadow: `0 8px 28px rgba(0, 0, 0, 0.35)`,
             textAlign: 'center',
           }}

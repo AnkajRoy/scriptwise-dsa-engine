@@ -62,6 +62,8 @@ BLANK_FRAME_STD_THRESHOLD = 4.0
 FROZEN_DIFF_THRESHOLD = 0.08
 FROZEN_MAX_SEC = 2.5
 TRANSITION_MIN_DIFF = 1.5
+FRAME0_MIN_LUMA = 18.0
+FRAME0_MIN_CONTRAST_STD = 14.0
 
 # Banned slang patterns (word-boundary matched to avoid false positives like 'your')
 BANNED_SLANG_PATTERNS = (
@@ -424,6 +426,24 @@ def extract_single_frame(video_path: Path, time_sec: float, width: int = 108, he
     return np.frombuffer(proc.stdout[:frame_bytes], dtype=np.uint8).reshape((height, width, 3))
 
 
+def evaluate_frame_brightness(
+    frame_rgb: np.ndarray,
+    min_luma: float = FRAME0_MIN_LUMA,
+    min_contrast_std: float = FRAME0_MIN_CONTRAST_STD,
+) -> dict[str, Any]:
+    """Compute Rec.709 luminance mean and contrast std dev on an RGB24 frame."""
+    rgb = frame_rgb.astype(np.float32)
+    luma = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
+    mean_luma = float(np.mean(luma))
+    contrast_std = float(np.std(luma))
+    is_dim = mean_luma < min_luma or contrast_std < min_contrast_std
+    return {
+        "mean_luma": round(mean_luma, 2),
+        "contrast_std": round(contrast_std, 2),
+        "is_dim": is_dim,
+    }
+
+
 def analyze_visual_quality(
     video_path: Path,
     timeline: dict[str, Any],
@@ -471,6 +491,23 @@ def analyze_visual_quality(
                 "invalid_pix_fmt",
             )
         )
+
+    # Frame-0 brightness / contrast gate (prevents dim/faded IG & YT thumbnails)
+    frame0 = extract_single_frame(video_path, 0.0)
+    frame0_stats: dict[str, Any] = {"mean_luma": None, "contrast_std": None, "is_dim": False}
+    if frame0 is not None:
+        frame0_stats = evaluate_frame_brightness(frame0)
+        if frame0_stats["is_dim"]:
+            issues.append(
+                _issue(
+                    "critical",
+                    "visual",
+                    0.0,
+                    f"Frame 0 is dim/low-contrast (luma={frame0_stats['mean_luma']:.1f} < {FRAME0_MIN_LUMA:.0f} "
+                    f"or std={frame0_stats['contrast_std']:.1f} < {FRAME0_MIN_CONTRAST_STD:.0f})",
+                    "dim_frame_0",
+                )
+            )
 
     sample_fps = 2.0
     frames = extract_downscaled_frames(video_path, sample_fps=sample_fps)
@@ -555,6 +592,9 @@ def analyze_visual_quality(
         "video_codec": specs["video_codec"],
         "pix_fmt": specs["pix_fmt"],
         "duration_sec": specs["duration_sec"],
+        "frame0_mean_luma": frame0_stats["mean_luma"],
+        "frame0_contrast_std": frame0_stats["contrast_std"],
+        "frame0_is_dim": frame0_stats["is_dim"],
         "sampled_frames": len(frames),
         "blank_frame_count": len(blank_timestamps),
         "max_frozen_sec": round(max_frozen_sec, 2),
@@ -787,6 +827,7 @@ def compute_score_and_improvements(issues: list[dict[str, Any]]) -> tuple[int, b
         "invalid_video_spec": "Verify Remotion renders 1080x1920 @ 30fps H.264 before publishing.",
         "invalid_pix_fmt": "Transcode MP4 with -pix_fmt yuv420p for universal YouTube/IG compatibility.",
         "blank_or_solid_frame": "Verify frame-0 full opacity and component rendering across every scene.",
+        "dim_frame_0": "Bake CoverCard onto first 2 frames and set thumb_offset=0 / cover_url so IG/YT covers stay bright.",
         "frozen_frame": "Add subtle micro-motion every 2-3 seconds so active trace steps stay visually alive.",
         "weak_scene_transition": "Add distinct slide/scale cue on scene transitions so consecutive steps differ clearly.",
         "banned_slang": "Remove banned slang words from episode narration JSON before TTS generation.",

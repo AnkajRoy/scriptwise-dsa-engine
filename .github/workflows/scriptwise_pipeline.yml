@@ -172,19 +172,30 @@ jobs:
           echo "Rendering from commit: $(git rev-parse --short HEAD) ($(git log -1 --pretty=%s))"
           rm -rf build .remotion/cache node_modules/.cache out
 
-      - name: Render 1080x1920 @ 30fps MP4 with Remotion
+      - name: Render 1080x1920 @ 30fps MP4 & high-contrast CoverCard
         if: steps.episode.outputs.found == 'true'
         run: |
           mkdir -p out
           npx remotion render src/index.ts ScriptWiseShort out/scriptwise_short.mp4 --codec=h264 --pixel-format=yuv420p
+          npx remotion still src/index.ts CoverCard out/cover.png
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+          # Bake CoverCard cleanly onto first 2 frames (0.066s @ 30fps, zero audio drift)
+          ffmpeg -y -v error -i out/scriptwise_short.mp4 -i out/cover.png \
+            -filter_complex "[1:v]scale=1080:1920[cov];[0:v][cov]overlay=0:0:enable='lt(n,2)'[v]" \
+            -map "[v]" -map "0:a?" -c:v libx264 -pix_fmt yuv420p -crf 20 -c:a copy -movflags +faststart \
+            out/scriptwise_short_covered.mp4
+          mv out/scriptwise_short_covered.mp4 out/scriptwise_short.mp4
 
-      - name: Upload rendered MP4 backup artifact
+      - name: Upload rendered MP4 & cover backup artifact
         if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/scriptwise_short.mp4') != ''
         uses: actions/upload-artifact@v4
         with:
           name: scriptwise-short-${{ github.run_number }}
           path: |
             out/scriptwise_short.mp4
+            out/cover.png
             public/timeline.json
           retention-days: 30
 
@@ -212,6 +223,9 @@ jobs:
           fi
           if [ -n "${DRIVE_FILE_ID:-}" ]; then
             EXTRA_ARGS="$EXTRA_ARGS --drive-file-id $DRIVE_FILE_ID"
+          fi
+          if [ -f "out/cover.png" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --cover out/cover.png"
           fi
           python3 scripts/publish.py \
             --episode "${{ steps.episode.outputs.episode_path }}" \

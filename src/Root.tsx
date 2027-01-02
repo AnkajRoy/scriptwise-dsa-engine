@@ -1,11 +1,24 @@
 import React from 'react';
-import { Composition, staticFile } from 'remotion';
+import { Composition, Still, staticFile } from 'remotion';
 import defaultTimelineJson from '../public/timeline.json';
+import { CoverCard } from './components/CoverCard';
 import { VIDEO_FPS, VIDEO_HEIGHT, VIDEO_WIDTH } from './constants';
 import { ScriptWiseShort } from './ScriptWiseShort';
 import type { TimelineData } from './types';
 
 const fallbackTimeline = defaultTimelineJson as TimelineData;
+
+async function fetchLiveTimeline(currentTimeline: TimelineData): Promise<TimelineData> {
+  try {
+    const res = await fetch(staticFile('timeline.json'));
+    if (res.ok) {
+      return (await res.json()) as TimelineData;
+    }
+  } catch {
+    // Fall back to statically bundled timeline.json
+  }
+  return currentTimeline;
+}
 
 export const RemotionRoot: React.FC = () => {
   return (
@@ -23,30 +36,38 @@ export const RemotionRoot: React.FC = () => {
         }}
         calculateMetadata={async ({ props }) => {
           const currentTimeline = (props.timeline as TimelineData | undefined) ?? fallbackTimeline;
-          try {
-            const res = await fetch(staticFile('timeline.json'));
-            if (res.ok) {
-              const liveTimeline = (await res.json()) as TimelineData;
-              return {
-                durationInFrames: liveTimeline.durationInFrames,
-                fps: liveTimeline.fps || VIDEO_FPS,
-                width: liveTimeline.width || VIDEO_WIDTH,
-                height: liveTimeline.height || VIDEO_HEIGHT,
-                props: {
-                  ...props,
-                  timeline: liveTimeline,
-                },
-              };
-            }
-          } catch {
-            // Fall back to statically bundled timeline.json
-          }
+          const liveTimeline = await fetchLiveTimeline(currentTimeline);
           return {
-            durationInFrames: currentTimeline.durationInFrames,
-            fps: currentTimeline.fps || VIDEO_FPS,
-            width: currentTimeline.width || VIDEO_WIDTH,
-            height: currentTimeline.height || VIDEO_HEIGHT,
-            props,
+            durationInFrames: liveTimeline.durationInFrames,
+            fps: liveTimeline.fps || VIDEO_FPS,
+            width: liveTimeline.width || VIDEO_WIDTH,
+            height: liveTimeline.height || VIDEO_HEIGHT,
+            props: {
+              ...props,
+              timeline: liveTimeline,
+            },
+          };
+        }}
+      />
+
+      <Still
+        id="CoverCard"
+        component={CoverCard as unknown as React.FC<Record<string, unknown>>}
+        width={VIDEO_WIDTH}
+        height={VIDEO_HEIGHT}
+        defaultProps={{
+          timeline: fallbackTimeline,
+        }}
+        calculateMetadata={async ({ props }) => {
+          const currentTimeline = (props.timeline as TimelineData | undefined) ?? fallbackTimeline;
+          const liveTimeline = await fetchLiveTimeline(currentTimeline);
+          return {
+            width: liveTimeline.width || VIDEO_WIDTH,
+            height: liveTimeline.height || VIDEO_HEIGHT,
+            props: {
+              ...props,
+              timeline: liveTimeline,
+            },
           };
         }}
       />

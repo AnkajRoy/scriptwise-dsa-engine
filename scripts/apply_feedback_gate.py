@@ -35,6 +35,7 @@ CRITICAL_AUTO_RULES = frozenset(
         "blank_or_solid_frame",
         "frozen_frame",
         "invalid_video_spec",
+        "dim_frame_0",
     }
 )
 
