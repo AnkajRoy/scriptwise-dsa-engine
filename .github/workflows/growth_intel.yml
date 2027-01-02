@@ -1,0 +1,67 @@
+name: ScriptWise Daily Growth Intelligence
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without uploading growth_report_*.json to Google Drive"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 4 * * *" # 09:30 AM IST daily
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scriptwise-growth-intel
+  cancel-in-progress: false
+
+env:
+  DRIVE_FEEDBACK_FOLDER_ID: "12YKB_zl1iy41wm_WGFmvK5RkFRZrc9JW"
+
+jobs:
+  analyze-growth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run daily growth analytics agent
+        env:
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          DRIVE_FEEDBACK_FOLDER_ID_SECRET: ${{ secrets.DRIVE_FEEDBACK_FOLDER_ID }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          export DRIVE_FEEDBACK_FOLDER_ID="${DRIVE_FEEDBACK_FOLDER_ID_SECRET:-12YKB_zl1iy41wm_WGFmvK5RkFRZrc9JW}"
+          EXTRA_ARGS=""
+          if [ "$DRY_RUN" = "true" ]; then
+            EXTRA_ARGS="--dry-run"
+          fi
+          python3 scripts/growth_intel_agent.py \
+            --feedback-folder-id "$DRIVE_FEEDBACK_FOLDER_ID" \
+            $EXTRA_ARGS
+
+      - name: Upload growth report artifact
+        if: always() && hashFiles('out/growth_report_*.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: scriptwise-growth-report-${{ github.run_number }}
+          path: out/growth_report_*.json
+          retention-days: 30
