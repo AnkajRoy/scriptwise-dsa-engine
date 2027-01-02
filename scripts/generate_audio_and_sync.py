@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import io
 import json
 import math
@@ -28,6 +29,7 @@ FPS = 30
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
 DEFAULT_SAMPLE_RATE = 24000
+WHISPER_SAMPLE_RATE = 16000
 SFX_START_AFTER_SEC = 3.5
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 DEFAULT_VOICE_NAME = "Rasalgethi"
@@ -39,8 +41,16 @@ TTS_STYLE_PREFIX = (
 )
 DEFAULT_RETRY_DELAYS = (5, 15, 30, 60)
 PAUSE_MARKER = "\n\n...\n\n"
+DEFAULT_SYNC_MODE = "whisper"
+DEFAULT_WHISPER_MODEL = "base"
+DEFAULT_WHISPER_LANGUAGE = "en"
+PER_STEP_SILENCE_PAD_SEC = 0.25
+PER_STEP_DEFAULT_DELAY_SEC = 21.0
+MIN_CONTENT_STEP_SEC = 2.2
+MAX_OUTRO_SEC = 7.0
+MAX_OUTRO_RATIO = 0.22
+MAX_ANCHOR_DEVIATION_SEC = 3.5
 SPLIT_WINDOW_TOLERANCE = 0.35
-MAX_DRIFT_SEC = 0.30
 
 
 def normalize_narration_for_tts(text: str) -> str:
@@ -393,262 +403,289 @@ def map_steps_to_timeline(
     return mapped_steps, total_frames
 
 
-_SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
-_SILENCE_END_RE = re.compile(
-    r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)\s*\|\s*silence_duration:\s*([0-9]+(?:\.[0-9]+)?)"
-)
+class AlignmentSanityError(RuntimeError):
+    """Raised when aligned step durations or anchors fail the real per-step sanity gate."""
 
 
-def detect_silences_ffmpeg(
-    wav_path: Path,
-    total_duration: float,
-    min_splits: int,
-) -> tuple[list[dict[str, float]], str]:
-    """Run ffmpeg silencedetect with adaptive thresholds to find real inter-step pauses."""
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin or not wav_path.exists():
-        return [], "unavailable"
+_NUM_WORD_MAP = {
+    "zero": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "thirteen": "13",
+    "fourteen": "14",
+    "fifteen": "15",
+    "sixteen": "16",
+    "seventeen": "17",
+    "eighteen": "18",
+    "nineteen": "19",
+    "twenty": "20",
+    "thirty": "30",
+    "forty": "40",
+    "fifty": "50",
+    "hundred": "100",
+    "lock": "lakh",
+    "lakh": "lakh",
+}
 
-    passes = [
-        ("-35dB", 0.40),
-        ("-35dB", 0.25),
-        ("-32dB", 0.20),
-        ("-28dB", 0.14),
-    ]
-    best: list[dict[str, float]] = []
-    used_spec = f"noise={passes[0][0]}:d={passes[0][1]}"
-    for noise_db, min_dur in passes:
-        spec = f"noise={noise_db}:d={min_dur}"
-        cmd = [
-            ffmpeg_bin,
-            "-hide_banner",
-            "-nostats",
-            "-i",
-            str(wav_path),
-            "-af",
-            f"silencedetect={spec}",
-            "-f",
-            "null",
-            "-",
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        stderr = proc.stderr or ""
-        silences: list[dict[str, float]] = []
-        cur_start: float | None = None
-        for line in stderr.splitlines():
-            ms = _SILENCE_START_RE.search(line)
-            if ms:
-                cur_start = float(ms.group(1))
+_CONTENT_SCENES = frozenset({"hook", "brute_force", "complexity_race", "optimal", "summary"})
+
+
+def resample_mono(samples: np.ndarray, src_sr: int, dst_sr: int = WHISPER_SAMPLE_RATE) -> np.ndarray:
+    """Resample mono float32 audio cleanly via linear interpolation (zero PyAV dependency)."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0 or src_sr == dst_sr:
+        return arr
+    n_out = max(1, int(round(arr.size * float(dst_sr) / float(src_sr))))
+    src_x = np.arange(arr.size, dtype=np.float64)
+    dst_x = np.linspace(0.0, max(0.0, float(arr.size - 1)), n_out, dtype=np.float64)
+    return np.interp(dst_x, src_x, arr).astype(np.float32)
+
+
+def transcribe_words_whisper(
+    samples: np.ndarray,
+    sample_rate: int,
+    model_name: str = DEFAULT_WHISPER_MODEL,
+    language: str | None = DEFAULT_WHISPER_LANGUAGE,
+) -> tuple[list[dict[str, Any]], str]:
+    """Run faster-whisper on CPU (int8) with word_timestamps=True using a 16kHz numpy array."""
+    from faster_whisper import WhisperModel
+
+    lang_arg: str | None = None
+    if language and language.strip().lower() not in ("auto", "none", ""):
+        lang_arg = language.strip().lower()
+
+    audio_16k = resample_mono(samples, sample_rate, WHISPER_SAMPLE_RATE)
+    t0 = time.monotonic()
+    print(
+        f"[WHISPER] Loading model='{model_name}' (cpu, int8) | language={lang_arg or 'auto'}...",
+        flush=True,
+    )
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, info = model.transcribe(
+        audio_16k,
+        word_timestamps=True,
+        beam_size=1,
+        language=lang_arg,
+        vad_filter=False,
+    )
+    words: list[dict[str, Any]] = []
+    for seg in segments:
+        for w in (seg.words or []):
+            token_text = str(w.word or "").strip()
+            if not token_text:
                 continue
-            me = _SILENCE_END_RE.search(line)
-            if me:
-                end_t = float(me.group(1))
-                dur_t = float(me.group(2))
-                start_t = cur_start if cur_start is not None else max(0.0, end_t - dur_t)
-                cur_start = None
-                if start_t <= 0.12 or end_t >= total_duration - 0.12:
-                    continue
-                silences.append(
-                    {
-                        "start": start_t,
-                        "end": end_t,
-                        "duration": dur_t,
-                        "mid": (start_t + end_t) / 2.0,
-                    }
-                )
-        if len(silences) >= len(best):
-            best = silences
-            used_spec = spec
-        if len(silences) >= min_splits:
-            return silences, f"ffmpeg-silencedetect({spec})"
-    return best, f"ffmpeg-silencedetect({used_spec})"
-
-
-def select_split_points_dp(
-    silences: list[dict[str, float]],
-    weights: list[float],
-    total_duration: float,
-    tolerance: float = SPLIT_WINDOW_TOLERANCE,
-) -> list[dict[str, Any]]:
-    """Select N-1 strictly increasing silence midpoints using exact DP maximizing
-    in-window count, total silence duration, and closeness to expected anchors.
-    """
-    n_splits = len(weights) - 1
-    if n_splits <= 0:
-        return []
-    total_w = float(sum(max(0.1, w) for w in weights))
-    targets: list[float] = []
-    windows: list[tuple[float, float]] = []
-    cum = 0.0
-    for b in range(n_splits):
-        cum += max(0.1, weights[b])
-        t = (cum / total_w) * total_duration
-        targets.append(t)
-        windows.append((max(0.25, t * (1.0 - tolerance)), min(total_duration - 0.25, t * (1.0 + tolerance))))
-
-    window_cands = [
-        [i for i, s in enumerate(silences) if lo <= s["mid"] <= hi]
-        for lo, hi in windows
-    ]
-
-    def _dp(cand_lists: list[list[int]], require_in_win: bool) -> list[int | None] | None:
-        neg_inf = (-1, -1.0, -1e9)
-        dp: list[dict[int, tuple[tuple[int, float, float], int | None]]] = []
-        for b in range(n_splits):
-            layer: dict[int, tuple[tuple[int, float, float], int | None]] = {}
-            target = targets[b]
-            lo, hi = windows[b]
-            for s_idx in cand_lists[b]:
-                s = silences[s_idx]
-                in_win = 1 if (lo <= s["mid"] <= hi) else 0
-                if require_in_win and not in_win:
-                    continue
-                norm_dist = abs(s["mid"] - target) / max(1.0, target)
-                local_dur = s["duration"] if in_win else 0.0
-                if b == 0:
-                    layer[s_idx] = ((in_win, round(local_dur, 4), -norm_dist), None)
-                else:
-                    best_score = neg_inf
-                    best_prev: int | None = None
-                    for prev_idx, (prev_score, _) in dp[b - 1].items():
-                        if silences[prev_idx]["mid"] + 0.35 >= s["mid"]:
-                            continue
-                        cand_score = (
-                            prev_score[0] + in_win,
-                            round(prev_score[1] + local_dur, 4),
-                            prev_score[2] - norm_dist,
-                        )
-                        if cand_score > best_score:
-                            best_score = cand_score
-                            best_prev = prev_idx
-                    if best_prev is not None:
-                        layer[s_idx] = (best_score, best_prev)
-            if not layer:
-                return None
-            dp.append(layer)
-        last_idx = max(dp[-1], key=lambda k: dp[-1][k][0])
-        chosen: list[int | None] = [None] * n_splits
-        cur: int | None = last_idx
-        for b in range(n_splits - 1, -1, -1):
-            chosen[b] = cur
-            assert cur is not None
-            cur = dp[b][cur][1]
-        return chosen
-
-    chosen_idxs: list[int | None] | None = None
-    if all(window_cands):
-        chosen_idxs = _dp(window_cands, require_in_win=True)
-    if chosen_idxs is None and len(silences) >= n_splits:
-        all_idxs = list(range(len(silences)))
-        chosen_idxs = _dp([all_idxs for _ in range(n_splits)], require_in_win=False)
-
-    out: list[dict[str, Any]] = []
-    used: set[int] = set()
-    prev_mid = 0.0
-    for b in range(n_splits):
-        target = targets[b]
-        lo, hi = windows[b]
-        s_idx = chosen_idxs[b] if chosen_idxs is not None else None
-        if s_idx is not None:
-            s = silences[s_idx]
-            used.add(s_idx)
-            in_win = lo <= s["mid"] <= hi
-            conf = (
-                "HIGH"
-                if (in_win and s["duration"] >= 0.50)
-                else ("MEDIUM" if (in_win and s["duration"] >= 0.25) else "LOW")
-            )
-            out.append(
+            words.append(
                 {
-                    "splitSec": s["mid"],
-                    "expectedSec": target,
-                    "silenceDurSec": s["duration"],
-                    "deviationSec": s["mid"] - target,
-                    "confidence": conf,
+                    "word": token_text,
+                    "start": round(float(w.start), 4),
+                    "end": round(float(w.end), 4),
                 }
             )
-            prev_mid = s["mid"]
-        else:
-            avail = [
-                (i, s)
-                for i, s in enumerate(silences)
-                if i not in used and s["mid"] > prev_mid + 0.35
-            ]
-            if avail:
-                bi, bs = min(avail, key=lambda pair: abs(pair[1]["mid"] - target))
-                used.add(bi)
-                out.append(
-                    {
-                        "splitSec": bs["mid"],
-                        "expectedSec": target,
-                        "silenceDurSec": bs["duration"],
-                        "deviationSec": bs["mid"] - target,
-                        "confidence": "LOW",
-                    }
-                )
-                prev_mid = bs["mid"]
-            else:
-                est = max(prev_mid + 0.4, min(total_duration - 0.4 * (n_splits - b), target))
-                out.append(
-                    {
-                        "splitSec": est,
-                        "expectedSec": target,
-                        "silenceDurSec": 0.0,
-                        "deviationSec": est - target,
-                        "confidence": "FALLBACK",
-                    }
-                )
-                prev_mid = est
+    detected = str(getattr(info, "language", None) or lang_arg or "unknown")
+    print(
+        f"[WHISPER] Transcribed {len(words)} words (lang={detected}) in {time.monotonic() - t0:.1f}s",
+        flush=True,
+    )
+    return words, detected
+
+
+def tokenize_for_alignment(text: str) -> list[str]:
+    """Normalize narration or Whisper text into lowercase alphanumeric alignment tokens."""
+    spoken = normalize_narration_for_tts(text or "")
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", spoken.lower())
+    out: list[str] = []
+    for tok in cleaned.split():
+        mapped = _NUM_WORD_MAP.get(tok, tok)
+        if mapped:
+            out.append(mapped)
     return out
 
 
-def align_steps_to_audio(
+def _token_similarity(a: str, b: str) -> float:
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    if len(a) >= 3 and len(b) >= 3 and a[:3] == b[:3]:
+        return max(0.65, ratio)
+    return ratio if ratio >= 0.70 else 0.0
+
+
+def _phrase_match_score(
+    phrase: list[str],
+    tokens: list[dict[str, Any]],
+    start_idx: int,
+    window: int = 10,
+) -> float:
+    """Weighted monotonic fuzzy match of phrase against tokens[start_idx : start_idx + window]."""
+    if not phrase or start_idx >= len(tokens):
+        return 0.0
+    end_idx = min(len(tokens), start_idx + window)
+    weighted_sum = 0.0
+    total_w = 0.0
+    pos = start_idx
+    for idx_p, pt in enumerate(phrase):
+        imp = 1.6 if idx_p == 0 else (1.3 if idx_p < 3 else 1.0)
+        total_w += imp
+        best_s = 0.0
+        best_j = pos
+        for j in range(pos, min(end_idx, pos + 4)):
+            sc = _token_similarity(pt, tokens[j]["tok"])
+            if sc > best_s:
+                best_s = sc
+                best_j = j
+        if best_s > 0.0:
+            weighted_sum += best_s * imp
+            pos = best_j + 1
+    return weighted_sum / max(1e-6, total_w)
+
+
+def _ends_sentence(raw_word: str) -> bool:
+    return bool(re.search(r"[.!?]['\"\)\]]*$", (raw_word or "").strip()))
+
+
+def align_steps_with_whisper_words(
     steps: list[dict[str, Any]],
-    wav_path: Path,
+    transcribed_words: list[dict[str, Any]],
     duration_sec: float,
-    pauses_sec: list[float],
     fps: int = FPS,
-) -> tuple[list[dict[str, Any]], int, str, float]:
-    """Align step boundaries against real silence gaps in the single generated WAV,
-    log each step's start/end timestamp, and assert total drift < 0.30s.
+) -> tuple[list[dict[str, Any]], int, str]:
+    """Sequentially align each step's normalized narration words to the Whisper word stream.
+
+    Uses monotonic dynamic programming combining:
+    - opening phrase match score at candidate start word j
+    - closing phrase match score immediately before j
+    - sentence-end punctuation boundary bonus (snapping cleanly to exact sentence starts)
+    - natural inter-word gap bonus and mid-sentence cut penalty
+    - soft positional prior preventing duplicate-word jumps
     """
-    total_frames = max(len(steps), int(round(duration_sec * fps)))
-    # Anchor weights from normalized TTS spoken word counts (falls back to explicit weight if narration empty)
-    weights: list[float] = []
-    for step in steps:
-        spoken = normalize_narration_for_tts(str(step.get("narration") or step.get("caption") or ""))
-        wc = len(spoken.split())
-        if wc > 0:
-            weights.append(float(wc))
-        else:
-            weights.append(float(max(1.0, float(step.get("weight") or 4.0))))
+    n_steps = len(steps)
+    total_frames = max(n_steps, int(round(duration_sec * fps)))
+    if n_steps == 0:
+        return [], 0, "faster-whisper"
 
-    silences, method = detect_silences_ffmpeg(wav_path, duration_sec, max(0, len(steps) - 1))
-    if not silences and pauses_sec:
-        silences = [
-            {"start": max(0.0, p - 0.12), "end": min(duration_sec, p + 0.12), "duration": 0.24, "mid": p}
-            for p in pauses_sec
-        ]
-        method = "rms-pause-dp"
+    tw: list[dict[str, Any]] = []
+    for w in transcribed_words:
+        raw = str(w.get("word") or "").strip()
+        toks = tokenize_for_alignment(raw)
+        if not toks:
+            continue
+        for t in toks:
+            tw.append(
+                {
+                    "tok": t,
+                    "start": float(w["start"]),
+                    "end": float(w["end"]),
+                    "raw": raw,
+                }
+            )
 
-    if silences and len(steps) > 1:
-        splits = select_split_points_dp(silences, weights, duration_sec)
-        sec_bounds = [0.0] + [sp["splitSec"] for sp in splits] + [duration_sec]
-        confidences = [sp["confidence"] for sp in splits] + ["END"]
-        expected_secs = [sp["expectedSec"] for sp in splits] + [duration_sec]
-        sil_durs = [sp["silenceDurSec"] for sp in splits] + [0.0]
-    else:
-        mapped_steps, total_frames = map_steps_to_timeline(steps, duration_sec, pauses_sec, fps)
-        drift = abs(mapped_steps[-1]["endSec"] - duration_sec)
+    if len(tw) < n_steps or n_steps == 1:
+        mapped_steps, total_frames = map_steps_to_timeline(steps, duration_sec, [], fps)
         for s in mapped_steps:
-            s["splitConfidence"] = "FALLBACK"
-        return mapped_steps, total_frames, "proportional-fallback", drift
+            s["anchorSec"] = s["startSec"]
+            s["anchorDeviationSec"] = 0.0
+            s["firstWordsHeard"] = " ".join(x["raw"] for x in tw[:6])
+            s["matchScore"] = 0.0
+            s["splitConfidence"] = "LOW"
+        return mapped_steps, total_frames, "faster-whisper(single-or-sparse-fallback)"
 
-    # Convert to gapless monotonically increasing integer frames ending at total_frames
+    step_toks = [
+        tokenize_for_alignment(str(s.get("narration") or s.get("caption") or ""))
+        for s in steps
+    ]
+    weights = [float(max(1, len(toks))) for toks in step_toks]
+    total_sw = sum(weights)
+
+    exp_word_pos: list[float] = []
+    cum = 0.0
+    for k in range(n_steps - 1):
+        cum += weights[k]
+        exp_word_pos.append((cum / total_sw) * len(tw))
+
+    # Score candidate word indices for every internal boundary k = 1 .. n_steps - 1
+    n_t = len(tw)
+    scores_per_boundary: list[dict[int, tuple[float, float]]] = []
+    for k in range(1, n_steps):
+        open_p = step_toks[k][:8]
+        close_p = list(reversed(step_toks[k - 1][-6:]))
+        exp_j = exp_word_pos[k - 1]
+        half_win = max(18, int(round(0.28 * n_t)))
+        lo = max(1, int(exp_j - half_win))
+        hi = min(n_t - 1, int(exp_j + half_win))
+        layer_scores: dict[int, tuple[float, float]] = {}
+        for j in range(lo, hi + 1):
+            open_sc = _phrase_match_score(open_p, tw, j, window=10)
+            rev_slice = [
+                {"tok": tw[idx]["tok"]}
+                for idx in range(j - 1, max(-1, j - 9), -1)
+            ]
+            close_sc = _phrase_match_score(close_p, rev_slice, 0, window=len(rev_slice)) if rev_slice else 0.0
+
+            gap = max(0.0, tw[j]["start"] - tw[j - 1]["end"])
+            prev_ends_sent = _ends_sentence(tw[j - 1]["raw"])
+            sent_bonus = 0.42 if prev_ends_sent else (-0.18 if gap < 0.14 else 0.0)
+            gap_bonus = min(0.30, gap * 0.65)
+            pos_pen = (abs(j - exp_j) / max(1.0, float(n_t))) * 0.60
+
+            # Also reward exact first-word match immediately after a sentence break
+            exact_head = 0.25 if (open_p and _token_similarity(open_p[0], tw[j]["tok"]) >= 0.85) else 0.0
+            total_sc = (1.15 * open_sc) + (0.60 * close_sc) + sent_bonus + gap_bonus + exact_head - pos_pen
+            phrase_conf = max(open_sc, 0.55 * open_sc + 0.45 * close_sc)
+            layer_scores[j] = (total_sc, phrase_conf)
+        scores_per_boundary.append(layer_scores)
+
+    # Monotonic DP choosing strictly increasing word indices j_1 < j_2 < ... < j_{N-1}
+    dp: list[dict[int, tuple[float, int | None]]] = []
+    min_words_between = 2 if n_t >= 3 * n_steps else 1
+    for b_idx, layer_scores in enumerate(scores_per_boundary):
+        layer: dict[int, tuple[float, int | None]] = {}
+        for j, (sc, _) in layer_scores.items():
+            if b_idx == 0:
+                layer[j] = (sc, None)
+            else:
+                best_val = -1e18
+                best_prev: int | None = None
+                for pj, (pv, _) in dp[b_idx - 1].items():
+                    if pj + min_words_between <= j and pv + sc > best_val:
+                        best_val = pv + sc
+                        best_prev = pj
+                if best_prev is not None:
+                    layer[j] = (best_val, best_prev)
+        if not layer:
+            # Fallback widening if narrow window conflicted
+            prev_best_j = max(dp[-1], key=lambda x: dp[-1][x][0]) if dp else 0
+            fallback_j = min(n_t - 1, prev_best_j + min_words_between)
+            layer[fallback_j] = (0.0, prev_best_j)
+        dp.append(layer)
+
+    last_j = max(dp[-1], key=lambda j: dp[-1][j][0])
+    chosen: list[int] = [0] * (n_steps - 1)
+    cur: int | None = last_j
+    for b_idx in range(n_steps - 2, -1, -1):
+        assert cur is not None
+        chosen[b_idx] = cur
+        cur = dp[b_idx][cur][1]
+
+    anchor_secs = [0.0] + [max(0.0, min(duration_sec, tw[j]["start"])) for j in chosen] + [duration_sec]
+    start_word_idxs = [0] + chosen + [n_t]
+
+    # Convert anchors cleanly to monotonic integer frame boundaries
     frame_bounds: list[int] = [0]
-    for i in range(1, len(sec_bounds) - 1):
-        f = int(round(sec_bounds[i] * fps))
-        remaining = len(sec_bounds) - 1 - i
+    for i in range(1, n_steps):
+        f = int(round(anchor_secs[i] * fps))
+        remaining = n_steps - i
         f = max(frame_bounds[-1] + 1, min(total_frames - remaining, f))
         frame_bounds.append(f)
     frame_bounds.append(total_frames)
@@ -657,44 +694,170 @@ def align_steps_to_audio(
     for i, step in enumerate(steps):
         sf = frame_bounds[i]
         ef = frame_bounds[i + 1]
+        st_sec = round(sf / float(fps), 4)
+        en_sec = round(ef / float(fps), 4)
+        anchor_s = round(anchor_secs[i], 4)
+        dev_s = round(abs(st_sec - anchor_s), 4)
+
+        w_start = start_word_idxs[i]
+        w_end = min(n_t, max(w_start + 1, min(start_word_idxs[i + 1], w_start + 7)))
+        heard = " ".join(x["raw"] for x in tw[w_start:w_end]).strip()
+
+        if i == 0:
+            p_conf = 1.0
+        else:
+            p_conf = scores_per_boundary[i - 1].get(chosen[i - 1], (0.0, 0.0))[1]
+        conf_label = "HIGH" if p_conf >= 0.55 else ("MEDIUM" if p_conf >= 0.28 else "LOW")
+
         entry = dict(step)
         entry["weight"] = round(weights[i], 3)
         entry["startFrame"] = sf
         entry["endFrame"] = ef
         entry["durationInFrames"] = ef - sf
-        entry["startSec"] = round(sf / float(fps), 4)
-        entry["endSec"] = round(ef / float(fps), 4)
-        entry["splitConfidence"] = confidences[i]
+        entry["startSec"] = st_sec
+        entry["endSec"] = en_sec
+        entry["anchorSec"] = anchor_s
+        entry["anchorDeviationSec"] = dev_s
+        entry["firstWordsHeard"] = heard
+        entry["matchScore"] = round(p_conf, 3)
+        entry["splitConfidence"] = conf_label
         mapped_steps.append(entry)
+
+    return mapped_steps, total_frames, "faster-whisper"
+
+
+def validate_step_alignment(
+    mapped_steps: list[dict[str, Any]],
+    duration_sec: float,
+    sync_mode: str,
+    min_content_sec: float = MIN_CONTENT_STEP_SEC,
+    max_outro_sec: float = MAX_OUTRO_SEC,
+    max_outro_ratio: float = MAX_OUTRO_RATIO,
+    max_anchor_deviation_sec: float = MAX_ANCHOR_DEVIATION_SEC,
+) -> None:
+    """Print the real per-step alignment table and raise AlignmentSanityError on bad splits."""
+    print("[SYNC] step_id | startSec | endSec | durationSec | first_words_heard", flush=True)
+    failures: list[str] = []
+    for step in mapped_steps:
+        sid = str(step.get("id") or "step")
+        scene = str(step.get("scene") or "").lower()
+        st = float(step["startSec"])
+        en = float(step["endSec"])
+        dur = en - st
+        heard = str(step.get("firstWordsHeard") or "").strip()
+        if not heard:
+            heard = " ".join(str(step.get("narration") or step.get("caption") or "").split()[:6])
         print(
-            f"[SYNC]   step {i + 1}/{len(steps)} ({entry['id']} / {entry['scene']}): "
-            f"{entry['startSec']:.2f}s -> {entry['endSec']:.2f}s ({entry['durationInFrames']}f) | "
-            f"exp_end={expected_secs[i]:.2f}s sil={sil_durs[i]:.2f}s | conf={confidences[i]}",
+            f"[SYNC] {sid} | {st:.2f} | {en:.2f} | {dur:.2f} | {heard}",
             flush=True,
         )
 
-    total_drift_sec = abs(mapped_steps[-1]["endSec"] - duration_sec)
-    print(
-        f"[SYNC] Alignment method={method} | total_drift={total_drift_sec:.4f}s "
-        f"(limit < {MAX_DRIFT_SEC:.2f}s)",
-        flush=True,
-    )
-    if total_drift_sec >= MAX_DRIFT_SEC:
-        raise RuntimeError(
-            f"Audio-visual drift {total_drift_sec:.4f}s exceeded {MAX_DRIFT_SEC:.2f}s limit!"
-        )
-    return mapped_steps, total_frames, method, total_drift_sec
+        if scene in _CONTENT_SCENES and dur < min_content_sec:
+            failures.append(
+                f"{sid} ({scene}) duration {dur:.2f}s < minimum {min_content_sec:.2f}s"
+            )
+        if scene == "outro":
+            ratio = dur / max(1e-6, duration_sec)
+            if dur > max_outro_sec:
+                failures.append(
+                    f"{sid} (outro) duration {dur:.2f}s > maximum {max_outro_sec:.2f}s"
+                )
+            elif ratio > max_outro_ratio:
+                failures.append(
+                    f"{sid} (outro) share {ratio * 100:.1f}% > maximum {max_outro_ratio * 100:.0f}%"
+                )
+        if sync_mode == "whisper":
+            anchor_dev = float(step.get("anchorDeviationSec") or 0.0)
+            if anchor_dev > max_anchor_deviation_sec:
+                failures.append(
+                    f"{sid} boundary deviates {anchor_dev:.2f}s from spoken anchor > {max_anchor_deviation_sec:.2f}s"
+                )
+
+    if failures:
+        detail = "; ".join(failures)
+        print(f"[SYNC] SANITY GATE FAILED: {detail}", file=sys.stderr, flush=True)
+        raise AlignmentSanityError(f"Step alignment sanity gate failed: {detail}")
+    print(f"[SYNC] Sanity gate PASSED ({sync_mode}, {len(mapped_steps)} steps)", flush=True)
 
 
-def build_dry_run_samples(steps: list[dict[str, Any]], sample_rate: int = DEFAULT_SAMPLE_RATE) -> np.ndarray:
-    """Build deterministic tone-burst preview audio separated by 0.85s silences so dry-run
-    exercises real ffmpeg silencedetect alignment end-to-end.
-    """
+def stitch_per_step_wavs(
+    step_wavs: list[tuple[np.ndarray, int]],
+    silence_pad_sec: float = PER_STEP_SILENCE_PAD_SEC,
+    target_sr: int | None = None,
+) -> tuple[np.ndarray, int, list[tuple[int, int]]]:
+    """Stitch one WAV per step with exact silence padding; return exact sample ranges."""
+    if not step_wavs:
+        raise ValueError("Cannot stitch empty step_wavs list")
+    sr = int(target_sr or step_wavs[0][1])
+    pad_samples = int(round(silence_pad_sec * sr))
+    pad = np.zeros(pad_samples, dtype=np.float32) if pad_samples > 0 else np.zeros(0, dtype=np.float32)
+
+    chunks: list[np.ndarray] = []
+    ranges: list[tuple[int, int]] = []
+    cursor = 0
+    for idx, (raw_samples, wav_sr) in enumerate(step_wavs):
+        s = resample_mono(raw_samples, wav_sr, sr)
+        chunks.append(s)
+        start_s = cursor
+        cursor += s.size
+        if idx < len(step_wavs) - 1 and pad_samples > 0:
+            chunks.append(pad)
+            cursor += pad_samples
+        ranges.append((start_s, cursor))
+    stitched = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+    return stitched, sr, ranges
+
+
+def build_per_step_timeline(
+    steps: list[dict[str, Any]],
+    step_ranges_samples: list[tuple[int, int]],
+    sample_rate: int,
+    fps: int = FPS,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """Lock every Remotion scene directly to its exact stitched WAV sample length (0.000s drift)."""
+    total_samples = step_ranges_samples[-1][1] if step_ranges_samples else 0
+    total_frames = max(len(steps), int(round((total_samples / float(sample_rate)) * fps)))
+
+    mapped_steps: list[dict[str, Any]] = []
+    prev_end_frame = 0
+    for idx, (step, (s_start, s_end)) in enumerate(zip(steps, step_ranges_samples)):
+        sf = prev_end_frame
+        if idx == len(steps) - 1:
+            ef = total_frames
+        else:
+            raw_ef = int(round((s_end / float(sample_rate)) * fps))
+            remaining = len(steps) - 1 - idx
+            ef = max(sf + 1, min(total_frames - remaining, raw_ef))
+        prev_end_frame = ef
+
+        spoken = normalize_narration_for_tts(str(step.get("narration") or step.get("caption") or ""))
+        entry = dict(step)
+        entry["weight"] = round(float(max(1, len(spoken.split()))), 3)
+        entry["startFrame"] = sf
+        entry["endFrame"] = ef
+        entry["durationInFrames"] = ef - sf
+        entry["startSec"] = round(sf / float(fps), 4)
+        entry["endSec"] = round(ef / float(fps), 4)
+        entry["anchorSec"] = round(s_start / float(sample_rate), 4)
+        entry["anchorDeviationSec"] = 0.0
+        entry["firstWordsHeard"] = " ".join(spoken.split()[:6])
+        entry["splitConfidence"] = "EXACT"
+        mapped_steps.append(entry)
+
+    return mapped_steps, total_frames, "per-step-exact-wav"
+
+
+def build_dry_run_samples(
+    steps: list[dict[str, Any]],
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    gap_sec: float = 0.15,
+) -> np.ndarray:
+    """Build deterministic continuous tone-burst preview audio with tiny 0.15s gaps (no fake 0.85s silences)."""
     chunks: list[np.ndarray] = []
     for i, step in enumerate(steps):
         spoken = normalize_narration_for_tts(str(step.get("narration") or step.get("caption") or ""))
         words = max(4, len(spoken.split()))
-        speech_dur = max(1.6, words / 2.6)
+        speech_dur = max(2.4, words / 2.6)
         n = int(round(speech_dur * sample_rate))
         t = np.linspace(0.0, speech_dur, n, endpoint=False)
         tone = (0.18 * np.sin(2.0 * np.pi * (220.0 + i * 16.0) * t)).astype(np.float32)
@@ -703,8 +866,8 @@ def build_dry_run_samples(steps: list[dict[str, Any]], sample_rate: int = DEFAUL
             tone[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
             tone[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         chunks.append(tone)
-        if i < len(steps) - 1:
-            chunks.append(np.zeros(int(round(0.85 * sample_rate)), dtype=np.float32))
+        if i < len(steps) - 1 and gap_sec > 0:
+            chunks.append(np.zeros(int(round(gap_sec * sample_rate)), dtype=np.float32))
     return np.concatenate(chunks) if chunks else np.zeros(sample_rate, dtype=np.float32)
 
 
@@ -1181,7 +1344,8 @@ def build_timeline_payload(
     mode: str,
     sfx_start_after_sec: float = SFX_START_AFTER_SEC,
     alignment_method: str | None = None,
-    total_drift_sec: float | None = None,
+    sync_mode: str | None = None,
+    max_anchor_deviation_sec: float | None = None,
 ) -> dict[str, Any]:
     audio_meta: dict[str, Any] = {
         "voFile": vo_file,
@@ -1192,8 +1356,10 @@ def build_timeline_payload(
     }
     if alignment_method is not None:
         audio_meta["alignmentMethod"] = alignment_method
-    if total_drift_sec is not None:
-        audio_meta["totalDriftSec"] = round(total_drift_sec, 4)
+    if sync_mode is not None:
+        audio_meta["syncMode"] = sync_mode
+    if max_anchor_deviation_sec is not None:
+        audio_meta["maxAnchorDeviationSec"] = round(max_anchor_deviation_sec, 4)
 
     ep_meta: dict[str, Any] = {
         "id": episode.get("id", "episode"),
@@ -1233,14 +1399,42 @@ def build_timeline_payload(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate Gemini TTS voiceover, auto-synced timeline.json, and post-3.5s SFX."
+        description="Generate Gemini TTS voiceover, exact-synced timeline.json, and post-3.5s SFX."
     )
     parser.add_argument("--episode", required=True, help="Path to episode JSON in queue/")
     parser.add_argument("--output-dir", default="public", help="Output directory (default: public)")
     parser.add_argument(
+        "--sync-mode",
+        choices=("whisper", "per-step"),
+        default=None,
+        help="Alignment mode: 'whisper' (default, 1 TTS call + faster-whisper word alignment) "
+        "or 'per-step' (1 TTS call per step, exact WAV sample lock).",
+    )
+    parser.add_argument(
+        "--whisper-model",
+        default=None,
+        help="faster-whisper CPU model size (default: WHISPER_MODEL env or 'base').",
+    )
+    parser.add_argument(
+        "--whisper-language",
+        default=None,
+        help="Whisper language code (default: WHISPER_LANGUAGE env or 'en'; use 'auto' to auto-detect).",
+    )
+    parser.add_argument(
+        "--per-step-delay",
+        type=float,
+        default=None,
+        help="Delay in seconds between per-step Gemini TTS API calls (default: 21.0s for 3 RPM free tier).",
+    )
+    parser.add_argument(
+        "--existing-wav",
+        default=None,
+        help="Optional pre-generated vo.wav to align with faster-whisper without calling Gemini TTS.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Skip Gemini API call and generate silent preview vo.wav + synced sfx.wav + timeline.json",
+        help="Skip Gemini API call and generate continuous preview vo.wav (0.15s gaps) + sfx.wav + timeline.json",
     )
     parser.add_argument(
         "--timeline-only",
@@ -1271,6 +1465,25 @@ def main() -> int:
     if not steps:
         print("ERROR: Episode JSON has no steps.", file=sys.stderr)
         return 1
+
+    env_sync_mode = os.environ.get("SYNC_MODE", "").strip().lower()
+    sync_mode = (args.sync_mode or env_sync_mode or DEFAULT_SYNC_MODE).strip().lower()
+    if sync_mode not in ("whisper", "per-step"):
+        print(f"ERROR: Invalid sync mode '{sync_mode}'. Choose 'whisper' or 'per-step'.", file=sys.stderr)
+        return 1
+
+    whisper_model = (
+        args.whisper_model or os.environ.get("WHISPER_MODEL", "").strip() or DEFAULT_WHISPER_MODEL
+    )
+    whisper_language = (
+        args.whisper_language or os.environ.get("WHISPER_LANGUAGE", "").strip() or DEFAULT_WHISPER_LANGUAGE
+    )
+    env_delay = os.environ.get("TTS_PER_STEP_DELAY_SEC", "").strip()
+    per_step_delay = float(
+        args.per_step_delay
+        if args.per_step_delay is not None
+        else (env_delay if env_delay else PER_STEP_DEFAULT_DELAY_SEC)
+    )
 
     env_voice = os.environ.get("TTS_VOICE", "").strip()
     voice_name = (args.voice or env_voice or DEFAULT_VOICE_NAME).strip()
@@ -1316,25 +1529,102 @@ def main() -> int:
             mode="none",
             sfx_start_after_sec=sfx_start_after_sec,
             alignment_method="timeline-only",
-            total_drift_sec=abs(mapped_steps[-1]["endSec"] - duration_sec),
+            sync_mode="timeline-only",
         )
         timeline_path.write_text(json.dumps(timeline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"[SYNC] Wrote fallback timeline: {timeline_path} ({total_frames} frames / {duration_sec:.2f}s)", flush=True)
         return 0
 
-    print(f"[TTS] Using voice={voice_name} | atempo={tts_atempo}", flush=True)
+    print(f"[TTS] Using voice={voice_name} | atempo={tts_atempo} | sync_mode={sync_mode}", flush=True)
+
+    pauses_sec = []
+    max_anchor_dev = 0.0
 
     if args.dry_run:
         print(
-            f"[SYNC] Dry-run mode: generating tone-burst preview vo.wav and synthesized sfx.wav "
-            f"(after {sfx_start_after_sec}s) to verify silencedetect alignment.",
+            f"[SYNC] Dry-run mode: generating continuous preview vo.wav (0.15s gaps) and sfx.wav "
+            f"(after {sfx_start_after_sec}s); using proportional preview timing.",
             flush=True,
         )
         sample_rate = DEFAULT_SAMPLE_RATE
-        vo_samples = build_dry_run_samples(steps, sample_rate)
+        vo_samples = build_dry_run_samples(steps, sample_rate, gap_sec=0.15)
         write_wav_samples(vo_path, vo_samples, sample_rate)
         duration_sec = len(vo_samples) / float(sample_rate)
         mode = "dry-run"
+        mapped_steps, total_frames = map_steps_to_timeline(steps, duration_sec, [], FPS)
+        alignment_method = "dry-run-proportional-preview"
+    elif args.existing_wav:
+        existing_path = Path(args.existing_wav)
+        if not existing_path.exists():
+            print(f"ERROR: --existing-wav file not found: {existing_path}", file=sys.stderr)
+            return 1
+        if existing_path.resolve() != vo_path.resolve():
+            shutil.copy2(existing_path, vo_path)
+        vo_samples, sample_rate = load_wav_samples(vo_path)
+        duration_sec = len(vo_samples) / float(sample_rate)
+        mode = "gemini-tts"
+        pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
+        words, detected_lang = transcribe_words_whisper(
+            vo_samples,
+            sample_rate,
+            model_name=whisper_model,
+            language=whisper_language,
+        )
+        mapped_steps, total_frames, alignment_method = align_steps_with_whisper_words(
+            steps=steps,
+            transcribed_words=words,
+            duration_sec=duration_sec,
+            fps=FPS,
+        )
+        alignment_method = f"{alignment_method}({whisper_model},lang={detected_lang})"
+        max_anchor_dev = max((float(s.get("anchorDeviationSec") or 0.0) for s in mapped_steps), default=0.0)
+    elif sync_mode == "per-step":
+        if not api_key:
+            print("ERROR: GEMINI_API_KEY env var is required for --sync-mode per-step.", file=sys.stderr, flush=True)
+            return 1
+        step_wavs: list[tuple[np.ndarray, int]] = []
+        tmp_dir = output_dir / "_step_wavs"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            for idx, step in enumerate(steps):
+                spoken = normalize_narration_for_tts(str(step.get("narration") or step.get("caption") or "").strip())
+                if not spoken:
+                    raise ValueError(f"Step {step.get('id')} has empty narration for per-step TTS.")
+                print(
+                    f"[TTS] Generating step {idx + 1}/{len(steps)} ({step.get('id')}) using {GEMINI_TTS_MODEL}...",
+                    flush=True,
+                )
+                wav_bytes, sr = generate_tts_wav(
+                    script_text=spoken,
+                    api_key=api_key,
+                    voice_name=voice_name,
+                )
+                step_wav_path = tmp_dir / f"{idx + 1:02d}_{step.get('id', 'step')}.wav"
+                step_wav_path.write_bytes(wav_bytes)
+                apply_atempo(step_wav_path, tts_atempo)
+                s_samples, s_sr = load_wav_samples(step_wav_path)
+                step_wavs.append((s_samples, s_sr))
+                if idx < len(steps) - 1 and per_step_delay > 0:
+                    print(f"[TTS] Waiting {per_step_delay:.1f}s before next step call (rate-limit guard)...", flush=True)
+                    time.sleep(per_step_delay)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        vo_samples, sample_rate, step_ranges = stitch_per_step_wavs(
+            step_wavs,
+            silence_pad_sec=PER_STEP_SILENCE_PAD_SEC,
+        )
+        write_wav_samples(vo_path, vo_samples, sample_rate)
+        duration_sec = len(vo_samples) / float(sample_rate)
+        mode = "gemini-tts"
+        pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
+        mapped_steps, total_frames, alignment_method = build_per_step_timeline(
+            steps=steps,
+            step_ranges_samples=step_ranges,
+            sample_rate=sample_rate,
+            fps=FPS,
+        )
+        max_anchor_dev = 0.0
     else:
         if not api_key:
             print("ERROR: GEMINI_API_KEY env var is required (or pass --dry-run).", file=sys.stderr, flush=True)
@@ -1353,15 +1643,33 @@ def main() -> int:
         vo_samples, sample_rate = load_wav_samples(vo_path)
         duration_sec = len(vo_samples) / float(sample_rate)
         mode = "gemini-tts"
+        pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
+        words, detected_lang = transcribe_words_whisper(
+            vo_samples,
+            sample_rate,
+            model_name=whisper_model,
+            language=whisper_language,
+        )
+        mapped_steps, total_frames, alignment_method = align_steps_with_whisper_words(
+            steps=steps,
+            transcribed_words=words,
+            duration_sec=duration_sec,
+            fps=FPS,
+        )
+        alignment_method = f"{alignment_method}({whisper_model},lang={detected_lang})"
+        max_anchor_dev = max((float(s.get("anchorDeviationSec") or 0.0) for s in mapped_steps), default=0.0)
 
-    pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
-    mapped_steps, total_frames, alignment_method, total_drift_sec = align_steps_to_audio(
-        steps=steps,
-        wav_path=vo_path,
-        duration_sec=duration_sec,
-        pauses_sec=pauses_sec,
-        fps=FPS,
-    )
+    # Real per-step sanity gate (always prints table; blocks publish on bad splits in live modes)
+    try:
+        validate_step_alignment(
+            mapped_steps=mapped_steps,
+            duration_sec=duration_sec,
+            sync_mode="dry-run" if args.dry_run else sync_mode,
+        )
+    except AlignmentSanityError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+
     sfx_samples, sfx_events = synthesize_sfx_track(
         mapped_steps=mapped_steps,
         total_samples=len(vo_samples),
@@ -1383,7 +1691,8 @@ def main() -> int:
         mode=mode,
         sfx_start_after_sec=sfx_start_after_sec,
         alignment_method=alignment_method,
-        total_drift_sec=total_drift_sec,
+        sync_mode="dry-run" if args.dry_run else sync_mode,
+        max_anchor_deviation_sec=max_anchor_dev,
     )
     timeline_path.write_text(
         json.dumps(timeline, indent=2, ensure_ascii=False) + "\n",
@@ -1392,7 +1701,7 @@ def main() -> int:
 
     print(
         f"[SYNC] Done ({mode}): {duration_sec:.2f}s | {total_frames} frames @ {FPS}fps | "
-        f"method={alignment_method} | drift={total_drift_sec:.4f}s | "
+        f"method={alignment_method} | max_anchor_dev={max_anchor_dev:.4f}s | "
         f"{len(pauses_sec)} pauses | {len(sfx_events)} SFX events (all >= {sfx_start_after_sec}s)",
         flush=True,
     )
