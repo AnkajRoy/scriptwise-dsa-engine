@@ -50,6 +50,7 @@ MIN_CONTENT_STEP_SEC = 2.2
 MAX_OUTRO_SEC = 7.0
 MAX_OUTRO_RATIO = 0.22
 MAX_ANCHOR_DEVIATION_SEC = 3.5
+TRANSITION_CUT_CUSHION_SEC = 0.22
 SPLIT_WINDOW_TOLERANCE = 0.35
 
 
@@ -617,11 +618,29 @@ def _ends_sentence(raw_word: str) -> bool:
     return bool(re.search(r"[.!?]['\"\)\]]*$", (raw_word or "").strip()))
 
 
+def compute_transition_cut_sec(
+    prev_word_end: float,
+    next_word_start: float,
+    duration_sec: float,
+    cushion_sec: float = TRANSITION_CUT_CUSHION_SEC,
+) -> float:
+    """Compute a safe scene-cut timestamp slightly after the previous word ends.
+
+    Targets prev_word_end + cushion_sec (+0.18s..+0.25s range, default 0.22s) so the
+    previous line lands cleanly, while strictly clamping <= next_word_start and
+    <= duration_sec so it never overlaps the next step's first spoken word.
+    """
+    target = float(prev_word_end) + max(0.0, float(cushion_sec))
+    safe_cap = min(float(duration_sec), float(next_word_start))
+    return max(0.0, min(target, safe_cap))
+
+
 def align_steps_with_whisper_words(
     steps: list[dict[str, Any]],
     transcribed_words: list[dict[str, Any]],
     duration_sec: float,
     fps: int = FPS,
+    cut_cushion_sec: float = TRANSITION_CUT_CUSHION_SEC,
 ) -> tuple[list[dict[str, Any]], int, str]:
     """Sequentially align each step's normalized narration words to the Whisper word stream.
 
@@ -740,13 +759,26 @@ def align_steps_with_whisper_words(
         chosen[b_idx] = cur
         cur = dp[b_idx][cur][1]
 
-    anchor_secs = [0.0] + [max(0.0, min(duration_sec, tw[j]["start"])) for j in chosen] + [duration_sec]
+    # Snap each internal cut slightly after previous step's last word ends (+0.22s cushion),
+    # safely clamped so it never overlaps the next step's first spoken word or extends duration.
+    next_word_starts = [0.0] + [max(0.0, min(duration_sec, tw[j]["start"])) for j in chosen] + [duration_sec]
+    anchor_secs = [0.0] + [
+        compute_transition_cut_sec(
+            tw[j - 1]["end"],
+            tw[j]["start"],
+            duration_sec,
+            cushion_sec=cut_cushion_sec,
+        )
+        for j in chosen
+    ] + [duration_sec]
     start_word_idxs = [0] + chosen + [n_t]
 
-    # Convert anchors cleanly to monotonic integer frame boundaries
+    # Convert anchors cleanly to monotonic integer frame boundaries without crossing next_word_start
     frame_bounds: list[int] = [0]
     for i in range(1, n_steps):
         f = int(round(anchor_secs[i] * fps))
+        max_non_overlap_f = int(math.floor(next_word_starts[i] * fps + 1e-9))
+        f = min(f, max_non_overlap_f)
         remaining = n_steps - i
         f = max(frame_bounds[-1] + 1, min(total_frames - remaining, f))
         frame_bounds.append(f)

@@ -63,6 +63,19 @@ REQUIRED_STEP_STRINGS = (
     "sfx",
 )
 
+KNOWN_SCENES = frozenset(
+    {
+        "hook",
+        "question",
+        "concept",
+        "brute_force",
+        "complexity_race",
+        "optimal",
+        "summary",
+        "outro",
+    }
+)
+
 
 def _is_non_empty_str(val: Any) -> bool:
     return isinstance(val, str) and val.strip() != ""

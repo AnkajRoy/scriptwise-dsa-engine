@@ -223,11 +223,18 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
             </div>
           )}
 
-          {/* Scene: Optional Concept-Intro Card */}
-          {activeStep.scene === 'concept' && (
+          {/* Scene: Optional Concept-Intro / Question Card */}
+          {(activeStep.scene === 'concept' ||
+            activeStep.scene === 'question') && (
             <ConceptCard
               text={activeStep.conceptText ?? activeStep.caption}
               subtitle={activeStep.conceptSubtitle ?? activeStep.expressionBadge}
+              badgeLabel={
+                activeStep.scene === 'question' ||
+                activeStep.phaseLabel.trim().toUpperCase() === 'QUESTION'
+                  ? 'QUESTION'
+                  : 'KEY CONCEPT'
+              }
               bullets={activeStep.bullets}
               stackItems={showStack ? resolvedStackItems : undefined}
               stackAction={activeStep.stackAction}
@@ -434,6 +441,7 @@ const ScaledCodePane: React.FC<{
 const ConceptCard: React.FC<{
   text: string;
   subtitle?: string;
+  badgeLabel?: string;
   bullets?: string[];
   stackItems?: (number | string)[];
   stackAction?: string;
@@ -443,6 +451,7 @@ const ConceptCard: React.FC<{
 }> = ({
   text,
   subtitle,
+  badgeLabel = 'KEY CONCEPT',
   bullets,
   stackItems,
   stackAction,
@@ -451,6 +460,7 @@ const ConceptCard: React.FC<{
   stepFrame,
 }) => {
   const { fps } = useVideoConfig();
+  const isQuestion = badgeLabel.trim().toUpperCase() === 'QUESTION';
   const cardIn = spring({
     frame: stepFrame,
     fps,
@@ -475,9 +485,12 @@ const ConceptCard: React.FC<{
           width: '100%',
           padding: '36px 34px',
           borderRadius: 28,
-          background:
-            'linear-gradient(145deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.14))',
-          border: '2px solid rgba(56, 189, 248, 0.5)',
+          background: isQuestion
+            ? 'linear-gradient(145deg, rgba(251, 191, 36, 0.14), rgba(56, 189, 248, 0.10))'
+            : 'linear-gradient(145deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.14))',
+          border: isQuestion
+            ? '2px solid rgba(251, 191, 36, 0.52)'
+            : '2px solid rgba(56, 189, 248, 0.5)',
           boxShadow: '0 24px 60px rgba(0, 0, 0, 0.48)',
           display: 'flex',
           flexDirection: 'column',
@@ -490,16 +503,20 @@ const ConceptCard: React.FC<{
             alignSelf: 'flex-start',
             padding: '7px 16px',
             borderRadius: 999,
-            backgroundColor: 'rgba(56, 189, 248, 0.18)',
-            border: '1.5px solid rgba(56, 189, 248, 0.55)',
+            backgroundColor: isQuestion
+              ? 'rgba(251, 191, 36, 0.18)'
+              : 'rgba(56, 189, 248, 0.18)',
+            border: isQuestion
+              ? '1.5px solid rgba(251, 191, 36, 0.6)'
+              : '1.5px solid rgba(56, 189, 248, 0.55)',
             fontFamily: "'JetBrains Mono', monospace",
             fontSize: 18,
             fontWeight: 800,
-            color: COLORS.brandBlue,
+            color: isQuestion ? '#FCD34D' : COLORS.brandBlue,
             letterSpacing: '0.08em',
           }}
         >
-          KEY CONCEPT
+          {badgeLabel}
         </div>
 
         <div

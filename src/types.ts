@@ -6,6 +6,7 @@ export type PointerPosition = 'top' | 'bottom';
 
 export type SceneKind =
   | 'hook'
+  | 'question'
   | 'concept'
   | 'brute_force'
   | 'complexity_race'

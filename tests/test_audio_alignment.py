@@ -229,3 +229,118 @@ def test_normalize_narration_for_tts():
     assert "O of n log n" in out
     assert "O of 1" in out
     assert "->" not in out and "<=" not in out and "!=" not in out
+
+
+def test_transition_cut_cushion_never_crosses_next_word():
+    # Comfortable 0.50s gap -> lands at prev_end + 0.22s (within +0.18s..+0.25s)
+    cut_wide = gas.compute_transition_cut_sec(prev_word_end=7.00, next_word_start=7.50, duration_sec=40.0)
+    assert 7.18 <= cut_wide <= 7.25
+    assert cut_wide <= 7.50
+
+    # Tight 0.10s gap -> clamped strictly to next_word_start
+    cut_tight = gas.compute_transition_cut_sec(prev_word_end=7.00, next_word_start=7.10, duration_sec=40.0)
+    assert cut_tight == pytest.approx(7.10)
+
+    # Slight Whisper overlap -> still clamped <= next_word_start
+    cut_overlap = gas.compute_transition_cut_sec(prev_word_end=7.20, next_word_start=7.15, duration_sec=40.0)
+    assert cut_overlap == pytest.approx(7.15)
+
+    # Clamped safely to total audio duration
+    cut_end = gas.compute_transition_cut_sec(prev_word_end=39.90, next_word_start=40.50, duration_sec=40.0)
+    assert cut_end == pytest.approx(40.0)
+
+    # End-to-end aligner check with 0.55s breath pause between steps
+    steps = [
+        {"id": "s1_hook", "scene": "hook", "narration": "Aaj dekhte hain Gas Station problem ka simple greedy trick."},
+        {"id": "s2_brute", "scene": "brute_force", "narration": "Brute force har station se start karke poora circle check karta hai."},
+        {"id": "s3_opt", "scene": "optimal", "narration": "Tank negative hote hi agle station se fresh start karo."},
+        {"id": "s4_outro", "scene": "outro", "narration": "Revision ke liye save karo aur next episode dekho."},
+    ]
+    stream, expected_starts, dur = _build_continuous_word_stream(
+        [s["narration"] for s in steps],
+        words_per_sec=2.8,
+        inter_step_gap_sec=0.55,
+    )
+    mapped, total_frames, _ = gas.align_steps_with_whisper_words(steps, stream, dur, fps=gas.FPS)
+    assert mapped[-1]["endFrame"] == total_frames
+    assert mapped[-1]["endSec"] == pytest.approx(total_frames / gas.FPS, abs=0.001)
+
+    # Verify every internal boundary lands after prev word end AND strictly <= next word start
+    for i in range(1, len(mapped)):
+        next_first_start = expected_starts[i]
+        # Find the preceding word end right before next_first_start
+        prev_words = [w for w in stream if w["start"] < next_first_start]
+        prev_last_end = prev_words[-1]["end"]
+        cut_s = mapped[i]["startSec"]
+        assert cut_s == mapped[i - 1]["endSec"]
+        assert cut_s >= prev_last_end + 0.18, f"Boundary {i} cut too early: {cut_s} vs prev_end={prev_last_end}"
+        assert cut_s <= next_first_start + 1e-6, f"Boundary {i} crossed next word: {cut_s} > {next_first_start}"
+
+
+def test_question_step_passes_validate_episode():
+    import validate_episode as ve
+
+    assert "question" in ve.KNOWN_SCENES
+    assert "concept" in ve.KNOWN_SCENES
+
+    for q_scene in ("concept", "question"):
+        ep = {
+            "id": "day39_question_flow",
+            "dayLabel": "DAY 39/30",
+            "series": "ScriptWise",
+            "handle": "@stackbyankaj",
+            "title": "Gas Station Problem",
+            "subtitle": "Greedy • LeetCode #134",
+            "target": "start = 3",
+            "array": [-2, -2, -2, 3, 3],
+            "code": {
+                "filename": "gas_station.py",
+                "language": "python",
+                "lines": ["def solve(gas, cost):", "    return 3"],
+            },
+            "outroRecipients": [{"name": "Krishna", "initials": "K", "accentColor": "#38BDF8"}],
+            "youtube": {
+                "title": "Gas Station Explained",
+                "description": "Clean beginner walkthrough without raw arrows.",
+                "tags": ["dsa", "python"],
+                "categoryId": "27",
+            },
+            "instagram": {"caption": "Save for interviews!"},
+            "steps": [
+                {
+                    "id": "s1_hook",
+                    "scene": "hook",
+                    "phaseLabel": "HOOK",
+                    "title": "Can You Complete the Loop?",
+                    "caption": "Har station try karein?",
+                    "narration": "Can you complete the circular gas station loop?",
+                    "weight": 1,
+                    "sfx": "none",
+                    "activeLines": [1],
+                },
+                {
+                    "id": "s2_question",
+                    "scene": q_scene,
+                    "phaseLabel": "QUESTION",
+                    "title": "What Is Given?",
+                    "caption": "Find starting index to finish full circle.",
+                    "narration": "Given gas and cost arrays, return the unique starting index.",
+                    "weight": 1,
+                    "sfx": "pop",
+                    "activeLines": [1],
+                },
+                {
+                    "id": "s3_summary",
+                    "scene": "summary",
+                    "phaseLabel": "SUMMARY",
+                    "title": "Key Takeaway",
+                    "caption": "Reset start when tank drops below zero.",
+                    "narration": "Reset start when tank drops below zero.",
+                    "weight": 1,
+                    "sfx": "match",
+                    "activeLines": [2],
+                },
+            ],
+        }
+        assert ve.validate_episode(ep) == []
+
