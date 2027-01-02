@@ -62,6 +62,13 @@ _YT_LONGFORM_MENTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+MAX_IG_HASHTAGS = 5
+_IG_HASHTAG_RE = re.compile(r"(?<![\w/])#([A-Za-z0-9_]+)")
+
+
+def count_instagram_hashtags(caption: str) -> int:
+    return len(_IG_HASHTAG_RE.findall(caption or ""))
+
 
 def _is_question_step(step: dict[str, Any]) -> bool:
     scene = str(step.get("scene") or "").strip().lower()
@@ -162,13 +169,32 @@ def analyze_episode_retention(
             }
         )
 
-    # 4. Topic cluster & YouTube 16:9 long-form deep dive CTA reminder
+    # 4. Instagram caption max-5 hashtag cap (IG 2026/2027 cap)
+    ig_caption = str(((episode.get("instagram") or {}).get("caption") or ""))
+    ig_hashtag_count = count_instagram_hashtags(ig_caption)
+    if ig_hashtag_count > MAX_IG_HASHTAGS:
+        warnings.append(
+            {
+                "rule": "ig_hashtags_exceed_cap",
+                "message": f"Instagram caption has {ig_hashtag_count} hashtags (> {MAX_IG_HASHTAGS} cap) — publish.py will auto-trim extras.",
+            }
+        )
+    elif ig_caption:
+        passes.append(f"Instagram hashtag count OK ({ig_hashtag_count}/{MAX_IG_HASHTAGS} max).")
+
+    # 5. Topic cluster & YouTube 16:9 Related Video mapping
+    longform_id_map: dict[str, str] | None = None
+    if isinstance(latest_growth_report, dict):
+        raw_map = latest_growth_report.get("longform_video_map")
+        if isinstance(raw_map, dict):
+            longform_id_map = {str(k): str(v) for k, v in raw_map.items() if v}
+
     cluster = growth.classify_topic_cluster(title, subtitle, ep_id)
-    cta_info = growth.get_longform_cta_for_cluster(cluster)
+    cta_info = growth.get_longform_cta_for_cluster(cluster, longform_id_map=longform_id_map)
     yt_desc = str(((episode.get("youtube") or {}).get("description") or ""))
     has_yt_longform_cta = bool(_YT_LONGFORM_MENTION_RE.search(f"{yt_desc} {tail_text}"))
 
-    # 5. Growth report context
+    # 6. Growth report context
     growth_context: dict[str, Any] = {"has_report": bool(latest_growth_report), "cluster_status": None, "hook_rules": []}
     if isinstance(latest_growth_report, dict):
         growth_context["date_utc"] = latest_growth_report.get("date_utc")
@@ -180,7 +206,7 @@ def analyze_episode_retention(
             elif len(patterns) >= 2 and patterns[-1].get("topic_cluster") == cluster:
                 growth_context["cluster_status"] = "UNDERPERFORMING CLUSTER — sharpen hook & visual contrast"
 
-    # 6. Recent feedback recurring reminders
+    # 7. Recent feedback recurring reminders
     recurring_qa_notes: list[str] = []
     if recent_feedback_reports:
         fb_analysis = feedback_gate.analyze_feedback_reports(recent_feedback_reports, recurring_threshold=2)
@@ -195,6 +221,7 @@ def analyze_episode_retention(
         "cluster_label": cta_info["cluster_label"],
         "longform_cta": cta_info,
         "has_yt_longform_cta": has_yt_longform_cta,
+        "ig_hashtag_count": ig_hashtag_count,
         "hook_word_count": len(hook_words),
         "has_question_immediately": has_question_immediately,
         "has_distribution_cta": bool(_SAVE_SHARE_COMMENT_RE.search(tail_text)),
@@ -223,7 +250,7 @@ def format_optimizer_summary_md(results: list[dict[str, Any]]) -> str:
         cta = res["longform_cta"]
         yt_state = "already referenced" if res["has_yt_longform_cta"] else "consider adding to description/pinned comment"
         lines.append(
-            f"- **YouTube 16:9 Watch-Hour CTA (pre-Feb 1, 2027):** Match with **{cta['longform_title']}** ({yt_state}) — _{cta['cta_line']}_"
+            f"- **YouTube 16:9 Related Video (pre-Feb 1, 2027):** **{cta['longform_title']}** ({yt_state}) — {cta['related_video_reminder']} — _{cta['cta_line']}_"
         )
         if res["recurring_qa_notes"]:
             lines.append("- **Recent QA reminders (non-blocking):** " + "; ".join(res["recurring_qa_notes"][:4]))

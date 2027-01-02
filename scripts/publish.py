@@ -496,6 +496,59 @@ def _create_temp_github_release_asset(
     return _create_temp_github_release_assets(gh_bin, repo, tag_name, [asset_path])[asset_path.name]
 
 
+MAX_IG_HASHTAGS = 5
+_IG_HASHTAG_RE = re.compile(r"(?<![\w/])#([A-Za-z0-9_]+)")
+
+
+def count_instagram_hashtags(caption: str) -> int:
+    """Count hashtags in an Instagram caption (ignoring URL fragments like example.com#frag)."""
+    return len(_IG_HASHTAG_RE.findall(caption or ""))
+
+
+def cap_instagram_hashtags(caption: str, max_hashtags: int = MAX_IG_HASHTAGS) -> tuple[str, int, int]:
+    """Enforce Instagram's max hashtag cap (5) while preserving order and deduplicating case-insensitively.
+
+    Returns (cleaned_caption, original_count, kept_count).
+    """
+    text = str(caption or "")
+    matches = list(_IG_HASHTAG_RE.finditer(text))
+    orig_count = len(matches)
+    if orig_count <= max_hashtags:
+        seen_check = {m.group(1).lower() for m in matches}
+        if len(seen_check) == orig_count:
+            return text.strip(), orig_count, orig_count
+
+    seen: set[str] = set()
+    kept = 0
+
+    def _replace(m: re.Match[str]) -> str:
+        nonlocal kept
+        key = m.group(1).lower()
+        if key in seen or kept >= max_hashtags:
+            return ""
+        seen.add(key)
+        kept += 1
+        return m.group(0)
+
+    cleaned = _IG_HASHTAG_RE.sub(_replace, text)
+    # Tidy leftover horizontal spaces and empty lines created by stripped hashtags
+    lines = [re.sub(r"[ \t]{2,}", " ", ln).rstrip() for ln in cleaned.splitlines()]
+    # Remove trailing empty lines and collapse 3+ consecutive blank lines
+    out_lines: list[str] = []
+    blank_run = 0
+    for ln in lines:
+        if ln.strip() == "":
+            blank_run += 1
+            if blank_run <= 1 and out_lines:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(ln.strip() if ln.startswith(" ") and not ln.strip().startswith("#") else ln)
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
+    return "\n".join(out_lines).strip(), orig_count, kept
+
+
 def upload_instagram_reel(
     video_path: Path,
     episode: dict[str, Any],
@@ -519,12 +572,18 @@ def upload_instagram_reel(
     repo = _resolve_github_repo(gh_bin)
     ig_video_path = ensure_instagram_compliant_mp4(video_path)
     ig_meta = episode.get("instagram") or {}
-    caption = str(
+    raw_caption = str(
         ig_meta.get("caption")
         or episode.get("caption")
         or episode.get("title")
         or "ScriptWise DSA"
     )
+    caption, orig_tags, kept_tags = cap_instagram_hashtags(raw_caption, max_hashtags=MAX_IG_HASHTAGS)
+    if orig_tags > kept_tags:
+        print(
+            f"[INSTAGRAM] Trimmed caption hashtags {orig_tags} -> {kept_tags} (max {MAX_IG_HASHTAGS} cap).",
+            flush=True,
+        )
 
     run_id = os.environ.get("GITHUB_RUN_ID", "").strip() or str(int(time.time()))
     safe_ep_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(episode.get("id") or "episode")).strip("-") or "episode"

@@ -53,57 +53,73 @@ CHANNEL_BASELINE = {
     "yt_ypp_deadline": "2027-02-01",
 }
 
-# Topic cluster -> matching 16:9 long-form deep dive CTA (for watch-hour acceleration)
+# Topic cluster -> matching 16:9 long-form deep dive CTA & Related Video ID mapping
 TOPIC_LONGFORM_CTA_MAP: dict[str, dict[str, str]] = {
     "dp": {
         "cluster_label": "Dynamic Programming",
         "longform_title": "DP Masterclass (1D & 2D Grids, Memoization → Tabulation)",
         "cta_line": "Want the full DP pattern blueprint? Watch the 16:9 DP Masterclass on YouTube.",
+        "env_key": "YT_LONGFORM_DP_ID",
+    },
+    "binary_search": {
+        "cluster_label": "Binary Search",
+        "longform_title": "Binary Search Mastery (Rotated Arrays & Answer Space)",
+        "cta_line": "Stop getting off-by-one bugs in Binary Search — watch the 16:9 deep dive on YouTube.",
+        "env_key": "YT_LONGFORM_BINARY_SEARCH_ID",
     },
     "trees": {
         "cluster_label": "Trees & BST",
         "longform_title": "Trees Deep Dive (DFS, BFS Level Order & BST Validation)",
         "cta_line": "Confused by recursion in trees? Check the full Trees visual breakdown on YouTube.",
+        "env_key": "YT_LONGFORM_TREES_ID",
     },
     "graphs": {
         "cluster_label": "Graphs & Grids",
         "longform_title": "Graphs & Grid Flood-Fill Deep Dive (BFS/DFS Patterns)",
         "cta_line": "Struggling with graph traversals? Watch the 16:9 Graphs deep dive on YouTube.",
+        "env_key": "YT_LONGFORM_GRAPHS_ID",
     },
     "linked_list": {
         "cluster_label": "Linked Lists",
         "longform_title": "Linked List Pointer Patterns (Dummy Node, Reverse & Cycle)",
         "cta_line": "Stop losing pointers in interviews — watch the Linked Lists deep dive on YouTube.",
+        "env_key": "YT_LONGFORM_LINKED_LIST_ID",
     },
     "stack": {
         "cluster_label": "Stack & Monotonic Stack",
         "longform_title": "Stack & Monotonic Stack Interview Patterns",
         "cta_line": "Master Monotonic Stack end-to-end in our 16:9 YouTube deep dive.",
+        "env_key": "YT_LONGFORM_STACK_ID",
     },
     "heap": {
         "cluster_label": "Heap & Priority Queue",
         "longform_title": "Top-K & Min/Max Heap Patterns Deep Dive",
         "cta_line": "See all Top-K heap variations visually in our 16:9 YouTube guide.",
+        "env_key": "YT_LONGFORM_HEAP_ID",
     },
     "intervals": {
         "cluster_label": "Intervals & Sorting",
         "longform_title": "Merge Intervals & Sweep-Line Patterns Deep Dive",
         "cta_line": "Full interval overlap cheat sheet inside our 16:9 YouTube deep dive.",
+        "env_key": "YT_LONGFORM_INTERVALS_ID",
     },
     "greedy": {
         "cluster_label": "Greedy Algorithms",
         "longform_title": "Greedy Intuition & Proof Patterns (Jump Game, Gas Station)",
         "cta_line": "Want to know WHEN greedy actually works? Watch the 16:9 Greedy breakdown on YouTube.",
+        "env_key": "YT_LONGFORM_GREEDY_ID",
     },
     "arrays_two_pointers": {
         "cluster_label": "Arrays & Two Pointers",
         "longform_title": "Arrays, Sliding Window & Two Pointers Complete Roadmap",
         "cta_line": "Lock in all array interview patterns with our 16:9 YouTube deep dive.",
+        "env_key": "YT_LONGFORM_ARRAYS_ID",
     },
     "general_dsa": {
         "cluster_label": "DSA Core Patterns",
         "longform_title": "ScriptWise DSA Pattern Masterclass (16:9 YouTube Deep Dive)",
         "cta_line": "Watch the matching 16:9 DSA pattern deep dive on YouTube for full intuition.",
+        "env_key": "YT_LONGFORM_GENERAL_ID",
     },
 }
 
@@ -136,6 +152,8 @@ def classify_topic_cluster(title: str, caption: str = "", item_id: str = "") -> 
         return "dp"
     if re.search(r"\bdp\b|\blis\b", hay):
         return "dp"
+    if any(k in hay for k in ("binary_search", "binary search", "rotated sorted", "search in rotated", "lower bound", "upper bound", "koko", "peak element", "bisect", "answer space")):
+        return "binary_search"
     if any(k in hay for k in ("tree", "bst", "max_depth", "max depth", "level_order", "level order", "trie", "binary tree")):
         return "trees"
     if any(k in hay for k in ("island", "graph", "grid_graph", "flood", "dijkstra", "topological", "course schedule", "bfs", "dfs")):
@@ -155,15 +173,64 @@ def classify_topic_cluster(title: str, caption: str = "", item_id: str = "") -> 
     return "general_dsa"
 
 
-def get_longform_cta_for_cluster(cluster: str) -> dict[str, str]:
-    return TOPIC_LONGFORM_CTA_MAP.get(cluster, TOPIC_LONGFORM_CTA_MAP["general_dsa"])
+def get_longform_cta_for_cluster(
+    cluster: str,
+    longform_id_map: dict[str, str] | None = None,
+) -> dict[str, str | None]:
+    """Return cluster's matching 16:9 long-form metadata + resolved YouTube video ID/URL if configured."""
+    base = dict(TOPIC_LONGFORM_CTA_MAP.get(cluster, TOPIC_LONGFORM_CTA_MAP["general_dsa"]))
+    env_key = base["env_key"]
+
+    resolved_id: str | None = None
+    if longform_id_map and longform_id_map.get(cluster):
+        resolved_id = str(longform_id_map[cluster]).strip() or None
+    if not resolved_id:
+        raw_map = os.environ.get("YT_LONGFORM_IDS_JSON", "").strip()
+        if raw_map:
+            try:
+                parsed = json.loads(raw_map)
+                if isinstance(parsed, dict) and parsed.get(cluster):
+                    resolved_id = str(parsed[cluster]).strip() or None
+            except json.JSONDecodeError:
+                pass
+    if not resolved_id:
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            resolved_id = env_val
+
+    base["video_id"] = resolved_id
+    base["video_url"] = f"https://youtube.com/watch?v={resolved_id}" if resolved_id else None
+    base["related_video_reminder"] = (
+        f"Link Related Video → `{resolved_id}` ({base['video_url']})"
+        if resolved_id
+        else f"Set `{env_key}` (or pair matching 16:9 video in YouTube Studio → Related Video)"
+    )
+    return base
+
+
+def extract_longform_id_map(items: list[dict[str, Any]]) -> dict[str, str]:
+    """Map each topic cluster to the top-viewed 16:9 YouTube long-form video ID discovered in items."""
+    best: dict[str, tuple[int, str]] = {}
+    for item in items:
+        if item.get("platform") != "youtube" or item.get("format") != "longform_16x9":
+            continue
+        vid = str(item.get("id") or "").strip()
+        if not vid:
+            continue
+        cluster = item.get("topic_cluster") or classify_topic_cluster(
+            str(item.get("title") or ""), str(item.get("caption") or ""), vid
+        )
+        views = _safe_int(item.get("views"))
+        if cluster not in best or views > best[cluster][0]:
+            best[cluster] = (views, vid)
+    return {k: v[1] for k, v in best.items()}
 
 
 def compute_composite_score(metrics: dict[str, Any]) -> dict[str, float]:
-    """Compute distribution-weighted composite engagement score.
+    """Compute distribution-weighted composite engagement score and per-1K-view rates.
 
     Weights: saves (4x), shares (4x), comments (3x), likes (1x).
-    Normalized per 100 views when views > 0.
+    Normalized per 100 views when views > 0, plus saves_per_1k_views and sends_per_1k_views.
     """
     views = _safe_int(metrics.get("views") if metrics.get("views") is not None else metrics.get("plays") if metrics.get("plays") is not None else metrics.get("viewCount"))
     reach = _safe_int(metrics.get("reach"))
@@ -182,10 +249,14 @@ def compute_composite_score(metrics: dict[str, Any]) -> dict[str, float]:
         normalized_score = (raw_score / views) * 100.0
         save_rate_pct = (saves / views) * 100.0
         share_rate_pct = (shares / views) * 100.0
+        saves_per_1k_views = (saves / views) * 1000.0
+        sends_per_1k_views = (shares / views) * 1000.0
     else:
         normalized_score = 0.0
         save_rate_pct = 0.0
         share_rate_pct = 0.0
+        saves_per_1k_views = 0.0
+        sends_per_1k_views = 0.0
 
     return {
         "views": views,
@@ -198,6 +269,8 @@ def compute_composite_score(metrics: dict[str, Any]) -> dict[str, float]:
         "normalized_score": round(normalized_score, 3),
         "save_rate_pct": round(save_rate_pct, 3),
         "share_rate_pct": round(share_rate_pct, 3),
+        "saves_per_1k_views": round(saves_per_1k_views, 2),
+        "sends_per_1k_views": round(sends_per_1k_views, 2),
     }
 
 
@@ -242,9 +315,13 @@ def rank_performers(
     return top, bottom
 
 
-def aggregate_pattern_performance(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Aggregate average weighted score and totals per DSA topic cluster."""
+def aggregate_pattern_performance(
+    items: list[dict[str, Any]],
+    longform_id_map: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate average weighted score, totals, and per-1K rates per DSA topic cluster."""
     scored = enrich_and_score_items(items)
+    id_map = longform_id_map if longform_id_map is not None else extract_longform_id_map(scored)
     groups: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for item in scored:
         groups[item["topic_cluster"]].append(item)
@@ -252,16 +329,24 @@ def aggregate_pattern_performance(items: list[dict[str, Any]]) -> list[dict[str,
     summary: list[dict[str, Any]] = []
     for cluster, rows in groups.items():
         avg_norm = sum(r["normalized_score"] for r in rows) / len(rows)
+        tot_views = sum(r["views"] for r in rows)
+        tot_saves = sum(r["saves"] for r in rows)
+        tot_shares = sum(r["shares"] for r in rows)
+        cta = get_longform_cta_for_cluster(cluster, longform_id_map=id_map)
         summary.append(
             {
                 "topic_cluster": cluster,
-                "cluster_label": get_longform_cta_for_cluster(cluster)["cluster_label"],
+                "cluster_label": cta["cluster_label"],
+                "matching_longform_video_id": cta["video_id"],
+                "matching_longform_title": cta["longform_title"],
                 "count": len(rows),
-                "total_views": sum(r["views"] for r in rows),
-                "total_saves": sum(r["saves"] for r in rows),
-                "total_shares": sum(r["shares"] for r in rows),
+                "total_views": tot_views,
+                "total_saves": tot_saves,
+                "total_shares": tot_shares,
                 "total_comments": sum(r["comments"] for r in rows),
                 "total_likes": sum(r["likes"] for r in rows),
+                "saves_per_1k_views": round((tot_saves / tot_views) * 1000.0, 2) if tot_views > 0 else 0.0,
+                "sends_per_1k_views": round((tot_shares / tot_views) * 1000.0, 2) if tot_views > 0 else 0.0,
                 "avg_normalized_score": round(avg_norm, 3),
             }
         )
@@ -681,8 +766,9 @@ def build_growth_report(
 ) -> dict[str, Any]:
     now = now_utc or dt.datetime.now(dt.timezone.utc)
     all_items = enrich_and_score_items(ig_items + yt_items)
+    longform_video_map = extract_longform_id_map(all_items)
     top_3, bottom_3 = rank_performers(all_items, top_n=3)
-    patterns = aggregate_pattern_performance(all_items)
+    patterns = aggregate_pattern_performance(all_items, longform_id_map=longform_video_map)
     topic_recs, hook_rules = build_recommendations_and_hook_rules(top_3, bottom_3, patterns, ig_meta)
 
     cur_followers = ig_meta.get("followers_count")
@@ -694,7 +780,25 @@ def build_growth_report(
     follower_delta = (cur_followers - prev_followers) if isinstance(cur_followers, int) else None
 
     total_views = sum(x["views"] for x in all_items)
+    total_saves = sum(x["saves"] for x in all_items)
+    total_shares = sum(x["shares"] for x in all_items)
+    saves_per_1k = round((total_saves / total_views) * 1000.0, 2) if total_views > 0 else 0.0
+    sends_per_1k = round((total_shares / total_views) * 1000.0, 2) if total_views > 0 else 0.0
     avg_score = round(sum(x["normalized_score"] for x in all_items) / len(all_items), 3) if all_items else 0.0
+
+    # Build resolved Related Video pairing map for core clusters (DP, Binary Search, Greedy, Trees, Linked List)
+    core_clusters = ("dp", "binary_search", "greedy", "trees", "linked_list")
+    related_video_reminders = {
+        c: get_longform_cta_for_cluster(c, longform_id_map=longform_video_map)
+        for c in core_clusters
+    }
+    resolved_longform_map = {
+        c: info["video_id"]
+        for c, info in related_video_reminders.items()
+        if info.get("video_id")
+    }
+    for k, v in longform_video_map.items():
+        resolved_longform_map.setdefault(k, v)
 
     return {
         "report_type": "growth_intel",
@@ -720,8 +824,14 @@ def build_growth_report(
             },
             "combined_posts_analyzed": len(all_items),
             "combined_views": total_views,
+            "total_saves": total_saves,
+            "total_shares": total_shares,
+            "saves_per_1k_views": saves_per_1k,
+            "sends_per_1k_views": sends_per_1k,
             "avg_weighted_score_per_100_views": avg_score,
         },
+        "longform_video_map": resolved_longform_map,
+        "related_video_reminders": related_video_reminders,
         "top_performers": top_3,
         "bottom_performers": bottom_3,
         "pattern_performance": patterns,
@@ -744,6 +854,8 @@ def format_growth_summary_md(report: dict[str, Any]) -> str:
         f"| Posts analyzed | **{cs.get('combined_posts_analyzed', 0)}** (IG: {ig.get('posts_fetched', 0)}, YT: {yt.get('videos_fetched', 0)} — Shorts: {yt.get('shorts_count', 0)}, 16:9: {yt.get('longform_count', 0)}) |",
         f"| IG Followers | **{ig.get('followers_count') if ig.get('followers_count') is not None else 'n/a'}** (delta: {ig.get('follower_delta') if ig.get('follower_delta') is not None else 'n/a'} vs {ig.get('previous_followers_ref')}) |",
         f"| Combined Views | **{cs.get('combined_views', 0):,}** |",
+        f"| Saves / 1K Views | **{cs.get('saves_per_1k_views', 0.0):.2f}** ({cs.get('total_saves', 0)} saves) |",
+        f"| Sends / 1K Views | **{cs.get('sends_per_1k_views', 0.0):.2f}** ({cs.get('total_shares', 0)} shares) |",
         f"| Avg Weighted Score (per 100 views) | **{cs.get('avg_weighted_score_per_100_views', 0.0):.2f}** (4×Saves + 4×Shares + 3×Comments + 1×Likes) |",
     ]
 
@@ -753,14 +865,14 @@ def format_growth_summary_md(report: dict[str, Any]) -> str:
             [
                 "",
                 "#### Top 3 Winning Patterns",
-                "| Platform | Topic | Title | Views | Saves | Shares | Comments | Likes | Score/100v |",
+                "| Platform | Topic | Title | Views | Saves/1K | Sends/1K | Comments | Likes | Score/100v |",
                 "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for row in top:
             title_safe = str(row.get("title") or "")[:48].replace("|", "/")
             lines.append(
-                f"| {row.get('platform')} | `{row.get('topic_cluster')}` | {title_safe} | {row.get('views', 0):,} | {row.get('saves', 0)} | {row.get('shares', 0)} | {row.get('comments', 0)} | {row.get('likes', 0)} | **{row.get('normalized_score', 0):.2f}** |"
+                f"| {row.get('platform')} | `{row.get('topic_cluster')}` | {title_safe} | {row.get('views', 0):,} | {row.get('saves_per_1k_views', 0.0):.1f} | {row.get('sends_per_1k_views', 0.0):.1f} | {row.get('comments', 0)} | {row.get('likes', 0)} | **{row.get('normalized_score', 0):.2f}** |"
             )
 
     bottom = report.get("bottom_performers") or []
@@ -769,15 +881,29 @@ def format_growth_summary_md(report: dict[str, Any]) -> str:
             [
                 "",
                 "#### Bottom 3 Underperformers",
-                "| Platform | Topic | Title | Views | Saves | Shares | Comments | Likes | Score/100v |",
+                "| Platform | Topic | Title | Views | Saves/1K | Sends/1K | Comments | Likes | Score/100v |",
                 "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
         for row in bottom:
             title_safe = str(row.get("title") or "")[:48].replace("|", "/")
             lines.append(
-                f"| {row.get('platform')} | `{row.get('topic_cluster')}` | {title_safe} | {row.get('views', 0):,} | {row.get('saves', 0)} | {row.get('shares', 0)} | {row.get('comments', 0)} | {row.get('likes', 0)} | {row.get('normalized_score', 0):.2f} |"
+                f"| {row.get('platform')} | `{row.get('topic_cluster')}` | {title_safe} | {row.get('views', 0):,} | {row.get('saves_per_1k_views', 0.0):.1f} | {row.get('sends_per_1k_views', 0.0):.1f} | {row.get('comments', 0)} | {row.get('likes', 0)} | {row.get('normalized_score', 0):.2f} |"
             )
+
+    rel_map = report.get("related_video_reminders") or {}
+    if rel_map:
+        lines.extend(
+            [
+                "",
+                "#### YouTube 16:9 Related Video Mapping (pre-Feb 1, 2027)",
+                "| Topic Cluster | Long-Form 16:9 Deep Dive | Video ID / Env Key |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for cluster, info in rel_map.items():
+            id_cell = f"`{info['video_id']}`" if info.get("video_id") else f"set `{info.get('env_key')}`"
+            lines.append(f"| `{cluster}` | {info.get('longform_title')} | {id_cell} |")
 
     recs = report.get("next_topic_recommendations") or []
     if recs:

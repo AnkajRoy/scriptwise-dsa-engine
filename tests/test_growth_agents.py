@@ -206,3 +206,76 @@ def test_optimizer_passes_clean_7_part_question_episode():
     assert res["has_yt_longform_cta"] is True
     assert res["topic_cluster"] == "dp"
     assert res["growth_context"]["cluster_status"] == "TOP WINNER CLUSTER"
+
+
+def test_instagram_hashtag_cap_in_publish_and_optimizer():
+    import publish as pub
+
+    # <= 5 hashtags kept untouched
+    ok_caption = "Master Dummy Node in 45s!\n#DSA #Python #LeetCode #Coding #Tech"
+    cleaned_ok, orig_ok, kept_ok = pub.cap_instagram_hashtags(ok_caption)
+    assert orig_ok == 5 and kept_ok == 5
+    assert cleaned_ok == ok_caption
+
+    # > 5 hashtags (including case-insensitive dup) trimmed cleanly to first 5 unique tags
+    over_caption = "Save this trick!\n#DSA #dsa #Python #LeetCode #Coding #Interviews #Reels #Shorts"
+    cleaned, orig, kept = pub.cap_instagram_hashtags(over_caption)
+    assert orig == 8 and kept == 5
+    assert pub.count_instagram_hashtags(cleaned) == 5
+    assert "#DSA" in cleaned and "#Interviews" in cleaned
+    assert "#Reels" not in cleaned and "#Shorts" not in cleaned
+
+    # Optimizer flags >5 hashtags
+    ep = {
+        "id": "day42_tags",
+        "title": "Binary Search on Rotated Array",
+        "subtitle": "LeetCode #33",
+        "instagram": {"caption": over_caption},
+        "youtube": {"description": "Walkthrough"},
+        "steps": [
+            {"id": "s1_hook", "scene": "hook", "phaseLabel": "HOOK", "narration": "Why does standard binary search fail on rotated arrays?", "caption": "Rotated trap"},
+            {"id": "s2_question", "scene": "question", "phaseLabel": "QUESTION", "narration": "Find target index in O(log n).", "caption": "Find target"},
+            {"id": "s3_summary", "scene": "summary", "phaseLabel": "SUMMARY", "narration": "Save this rotated check!", "caption": "Save it"},
+        ],
+    }
+    res = opt.analyze_episode_retention(ep)
+    assert "ig_hashtags_exceed_cap" in {w["rule"] for w in res["warnings"]}
+    assert res["ig_hashtag_count"] == 8
+    assert res["topic_cluster"] == "binary_search"
+
+
+def test_per_1k_rates_and_related_video_id_mapping(monkeypatch: pytest.MonkeyPatch):
+    # Check rate-normalized saves_per_1k_views & sends_per_1k_views
+    sc = growth.compute_composite_score({"views": 2500, "saves": 50, "shares": 25, "comments": 5, "likes": 100})
+    assert sc["saves_per_1k_views"] == pytest.approx(20.0)
+    assert sc["sends_per_1k_views"] == pytest.approx(10.0)
+
+    # Zero-view safety
+    sc0 = growth.compute_composite_score({"views": 0, "saves": 10, "shares": 5})
+    assert sc0["saves_per_1k_views"] == 0.0
+    assert sc0["sends_per_1k_views"] == 0.0
+
+    # Binary search + Related Video ID extraction from real 16:9 YT item and env var
+    monkeypatch.setenv("YT_LONGFORM_GREEDY_ID", "abc123greedy")
+    yt_items = [
+        {"platform": "youtube", "format": "longform_16x9", "id": "dpVid999", "title": "DP Masterclass", "views": 1200, "likes": 80, "comments": 10, "saves": 0, "shares": 0},
+    ]
+    ig_items = [
+        {"platform": "instagram", "format": "reels", "id": "ig1", "title": "Climbing Stairs DP", "views": 1000, "likes": 40, "comments": 4, "saves": 30, "shares": 12},
+        {"platform": "instagram", "format": "reels", "id": "ig2", "title": "Binary Search in Rotated Sorted Array", "views": 1000, "likes": 20, "comments": 2, "saves": 10, "shares": 5},
+    ]
+    report = growth.build_growth_report(ig_items, {"available": True, "followers_count": 82}, yt_items, {"available": True, "shorts_count": 0, "longform_count": 1}, [])
+    assert report["channel_summary"]["saves_per_1k_views"] == pytest.approx(round((40 / 3200) * 1000.0, 2))
+    assert report["channel_summary"]["sends_per_1k_views"] == pytest.approx(round((17 / 3200) * 1000.0, 2))
+    assert report["longform_video_map"]["dp"] == "dpVid999"
+    assert report["longform_video_map"]["greedy"] == "abc123greedy"
+    assert "binary_search" in report["related_video_reminders"]
+    assert "trees" in report["related_video_reminders"]
+    assert "linked_list" in report["related_video_reminders"]
+
+    md = growth.format_growth_summary_md(report)
+    assert "Saves / 1K Views" in md
+    assert "Sends / 1K Views" in md
+    assert "dpVid999" in md
+    assert "abc123greedy" in md
+
