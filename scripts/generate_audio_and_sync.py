@@ -135,6 +135,42 @@ def apply_atempo(wav_path: Path, tempo: float) -> None:
     tmp_path.replace(wav_path)
 
 
+def normalize_loudness_wav(wav_path: Path, target_lufs: float = -14.0, true_peak_db: float = -1.5) -> None:
+    """Normalize WAV loudness to target_lufs (-14 LUFS) with -1.5 dBTP ceiling via ffmpeg loudnorm."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not wav_path.exists():
+        return
+    tmp_path = wav_path.with_name(f"{wav_path.stem}_norm.wav")
+    print(f"[TTS] Normalizing loudness to {target_lufs:.1f} LUFS (TP<={true_peak_db:.1f} dBTP)...", flush=True)
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-v",
+            "error",
+            "-i",
+            str(wav_path),
+            "-af",
+            f"loudnorm=I={target_lufs}:TP={true_peak_db}:LRA=11",
+            "-ac",
+            "1",
+            "-ar",
+            str(DEFAULT_SAMPLE_RATE),
+            "-c:a",
+            "pcm_s16le",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and tmp_path.exists():
+        tmp_path.replace(wav_path)
+    else:
+        tmp_path.unlink(missing_ok=True)
+        print(f"[TTS] Warning: loudnorm skipped ({(proc.stderr or '').strip()[:200]})", file=sys.stderr, flush=True)
+
+
 def parse_sample_rate(mime_type: str, default: int = DEFAULT_SAMPLE_RATE) -> int:
     match = re.search(r"rate=(\d+)", mime_type or "")
     return int(match.group(1)) if match else default
@@ -281,6 +317,32 @@ def write_wav_samples(wav_path: Path, samples: np.ndarray, sample_rate: int) -> 
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm.tobytes())
+
+
+def trim_trailing_silence(
+    samples: np.ndarray,
+    sample_rate: int,
+    max_tail_sec: float = 0.25,
+    threshold_ratio: float = 0.04,
+) -> np.ndarray:
+    """Trim excessive trailing dead air (> max_tail_sec) for seamless Shorts looping."""
+    if samples.size == 0:
+        return samples
+    win = max(1, int(sample_rate * 0.02))
+    n_wins = samples.size // win
+    if n_wins < 2:
+        return samples
+    rms = np.sqrt(np.mean(samples[: n_wins * win].reshape(n_wins, win) ** 2, axis=1))
+    peak = float(np.percentile(rms, 95)) if np.any(rms > 0) else 0.0
+    if peak <= 1e-6:
+        return samples
+    thresh = max(0.004, peak * threshold_ratio)
+    active = np.where(rms >= thresh)[0]
+    if active.size == 0:
+        return samples
+    last_active_sample = min(samples.size, int((active[-1] + 1) * win))
+    keep_end = min(samples.size, last_active_sample + int(round(max_tail_sec * sample_rate)))
+    return samples[:keep_end]
 
 
 def detect_speech_pauses(
@@ -1614,7 +1676,13 @@ def main() -> int:
             step_wavs,
             silence_pad_sec=PER_STEP_SILENCE_PAD_SEC,
         )
+        vo_samples = trim_trailing_silence(vo_samples, sample_rate, max_tail_sec=0.25)
+        if step_ranges:
+            last_start, last_end = step_ranges[-1]
+            step_ranges[-1] = (last_start, min(last_end, len(vo_samples)))
         write_wav_samples(vo_path, vo_samples, sample_rate)
+        normalize_loudness_wav(vo_path)
+        vo_samples, sample_rate = load_wav_samples(vo_path)
         duration_sec = len(vo_samples) / float(sample_rate)
         mode = "gemini-tts"
         pauses_sec = detect_speech_pauses(vo_samples, sample_rate)
@@ -1640,6 +1708,12 @@ def main() -> int:
         )
         vo_path.write_bytes(wav_bytes)
         apply_atempo(vo_path, tts_atempo)
+        vo_samples, sample_rate = load_wav_samples(vo_path)
+        trimmed = trim_trailing_silence(vo_samples, sample_rate, max_tail_sec=0.25)
+        if len(trimmed) < len(vo_samples):
+            vo_samples = trimmed
+            write_wav_samples(vo_path, vo_samples, sample_rate)
+        normalize_loudness_wav(vo_path)
         vo_samples, sample_rate = load_wav_samples(vo_path)
         duration_sec = len(vo_samples) / float(sample_rate)
         mode = "gemini-tts"

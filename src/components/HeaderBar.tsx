@@ -27,14 +27,14 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         gap: 16,
       }}
     >
-      {/* Top progress bar */}
+      {/* Top retention progress bar */}
       <div
         style={{
           width: '100%',
           height: 6,
           borderRadius: 999,
           backgroundColor: 'rgba(148, 163, 184, 0.18)',
-          overflow: 'hidden',
+          position: 'relative',
         }}
       >
         <div
@@ -43,8 +43,24 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             height: '100%',
             borderRadius: 999,
             background: 'linear-gradient(90deg, #38BDF8, #818CF8, #34D399)',
+            position: 'relative',
           }}
-        />
+        >
+          {pct > 1 && (
+            <span
+              style={{
+                position: 'absolute',
+                right: -4,
+                top: -2,
+                width: 10,
+                height: 10,
+                borderRadius: '50%',
+                backgroundColor: '#A7F3D0',
+                boxShadow: '0 0 10px rgba(52, 211, 153, 0.9)',
+              }}
+            />
+          )}
+        </div>
       </div>
 
       {/* Badges row */}

@@ -122,6 +122,11 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
     activeStep.bullets && activeStep.bullets.length > 0
   );
 
+  const gridShiftX = (frame * 0.35) % 64;
+  const gridShiftY = (frame * 0.2) % 64;
+  // Subtle rhythmic 2.6s (78f) micro-motion keeps active steps lively without breaking VisualStage layouts
+  const microPulse = 1 + 0.006 * Math.sin((frame / 78) * Math.PI * 2);
+
   return (
     <AbsoluteFill
       style={{
@@ -130,12 +135,13 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
         fontFamily: "'Inter', sans-serif",
       }}
     >
-      {/* Subtle architectural grid backdrop */}
+      {/* Subtle animated architectural grid backdrop */}
       <AbsoluteFill
         style={{
           backgroundImage:
-            'linear-gradient(to right, rgba(148,163,184,0.05) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.05) 1px, transparent 1px)',
+            'linear-gradient(to right, rgba(148,163,184,0.055) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.055) 1px, transparent 1px)',
           backgroundSize: '64px 64px',
+          backgroundPosition: `${gridShiftX.toFixed(2)}px ${gridShiftY.toFixed(2)}px`,
           pointerEvents: 'none',
         }}
       />
@@ -295,7 +301,10 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
               )}
 
               {hasSummaryBullets && (
-                <BulletCard bullets={activeStep.bullets!} />
+                <BulletCard
+                  bullets={activeStep.bullets!}
+                  headerLabel="SAVE FOR INTERVIEWS"
+                />
               )}
             </div>
           )}
@@ -305,14 +314,23 @@ export const ScriptWiseShort: React.FC<ScriptWiseShortProps> = ({
             activeStep.scene === 'brute_force' ||
             activeStep.scene === 'optimal') && (
             <>
-              <VisualStage
-                visualType={visualType}
-                episode={timeline.episode}
-                step={activeStep}
-                values={arrayValues}
-                stepFrame={stepFrame}
-                title={arrayTitle}
-              />
+              <div
+                style={{
+                  transform: `scale(${microPulse.toFixed(4)})`,
+                  transformOrigin: 'center center',
+                  display: 'flex',
+                  justifyContent: 'center',
+                }}
+              >
+                <VisualStage
+                  visualType={visualType}
+                  episode={timeline.episode}
+                  step={activeStep}
+                  values={arrayValues}
+                  stepFrame={stepFrame}
+                  title={arrayTitle}
+                />
+              </div>
 
               {showStack && timeline.episode.code.lines.length > 0 ? (
                 <div
@@ -526,14 +544,18 @@ const ConceptCard: React.FC<{
   );
 };
 
-const BulletCard: React.FC<{ bullets: string[] }> = ({ bullets }) => (
+const BulletCard: React.FC<{ bullets: string[]; headerLabel?: string }> = ({
+  bullets,
+  headerLabel,
+}) => (
   <div
     style={{
       width: '100%',
       padding: '26px 28px',
       borderRadius: 24,
       backgroundColor: COLORS.surface,
-      border: `1.5px solid ${COLORS.borderStrong}`,
+      border: `1.5px solid ${headerLabel ? COLORS.greenBorder : COLORS.borderStrong}`,
+      boxShadow: headerLabel ? '0 18px 44px rgba(0, 0, 0, 0.42)' : undefined,
       display: 'flex',
       flexDirection: 'column',
       gap: 18,
@@ -541,6 +563,24 @@ const BulletCard: React.FC<{ bullets: string[] }> = ({ bullets }) => (
       flexShrink: 0,
     }}
   >
+    {headerLabel && (
+      <div
+        style={{
+          alignSelf: 'flex-start',
+          padding: '6px 14px',
+          borderRadius: 999,
+          backgroundColor: 'rgba(52, 211, 153, 0.14)',
+          border: `1.5px solid ${COLORS.green}`,
+          fontFamily: "'JetBrains Mono', monospace",
+          fontSize: 15,
+          fontWeight: 800,
+          color: '#A7F3D0',
+          letterSpacing: '0.08em',
+        }}
+      >
+        {headerLabel}
+      </div>
+    )}
     {bullets.map((item, idx) => (
       <div
         key={idx}

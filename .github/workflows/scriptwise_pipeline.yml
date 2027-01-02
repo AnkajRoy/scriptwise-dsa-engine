@@ -131,6 +131,15 @@ jobs:
         run: |
           python3 scripts/validate_episode.py --episode "${{ steps.episode.outputs.episode_path }}"
 
+      - name: Run pre-render feedback gate (last 30 days)
+        if: steps.episode.outputs.found == 'true'
+        env:
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          DRIVE_FEEDBACK_FOLDER_ID_SECRET: ${{ secrets.DRIVE_FEEDBACK_FOLDER_ID }}
+        run: |
+          export DRIVE_FEEDBACK_FOLDER_ID="${DRIVE_FEEDBACK_FOLDER_ID_SECRET:-12YKB_zl1iy41wm_WGFmvK5RkFRZrc9JW}"
+          python3 scripts/apply_feedback_gate.py --feedback-folder-id "$DRIVE_FEEDBACK_FOLDER_ID"
+
       - name: Generate Hinglish TTS voiceover & synced timeline.json
         if: steps.episode.outputs.found == 'true'
         env:
@@ -167,7 +176,7 @@ jobs:
         if: steps.episode.outputs.found == 'true'
         run: |
           mkdir -p out
-          npx remotion render src/index.ts ScriptWiseShort out/scriptwise_short.mp4 --codec=h264
+          npx remotion render src/index.ts ScriptWiseShort out/scriptwise_short.mp4 --codec=h264 --pixel-format=yuv420p
 
       - name: Upload rendered MP4 backup artifact
         if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/scriptwise_short.mp4') != ''
@@ -218,3 +227,28 @@ jobs:
             --file-id "${{ steps.episode.outputs.drive_file_id }}" \
             --queue-folder-id "$GDRIVE_QUEUE_FOLDER_ID" \
             --done-folder-id "$GDRIVE_DONE_FOLDER_ID"
+
+      - name: Post-upload QA audit & Drive feedback report
+        if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/scriptwise_short.mp4') != ''
+        env:
+          GOOGLE_DRIVE_CREDENTIALS: ${{ secrets.GOOGLE_DRIVE_CREDENTIALS }}
+          DRIVE_FEEDBACK_FOLDER_ID_SECRET: ${{ secrets.DRIVE_FEEDBACK_FOLDER_ID }}
+          WHISPER_MODEL: ${{ vars.WHISPER_MODEL || 'base' }}
+          WHISPER_LANGUAGE: ${{ vars.WHISPER_LANGUAGE || 'en' }}
+        run: |
+          export DRIVE_FEEDBACK_FOLDER_ID="${DRIVE_FEEDBACK_FOLDER_ID_SECRET:-12YKB_zl1iy41wm_WGFmvK5RkFRZrc9JW}"
+          python3 scripts/post_upload_audit.py \
+            --video out/scriptwise_short.mp4 \
+            --timeline public/timeline.json \
+            --vo public/vo.wav \
+            --sfx public/sfx.wav \
+            --episode "${{ steps.episode.outputs.episode_path }}" \
+            --feedback-folder-id "$DRIVE_FEEDBACK_FOLDER_ID" || true
+
+      - name: Upload QA feedback report artifact
+        if: always() && steps.episode.outputs.found == 'true' && hashFiles('out/feedback_*.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: scriptwise-feedback-${{ github.run_number }}
+          path: out/feedback_*.json
+          retention-days: 30
